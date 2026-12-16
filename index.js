@@ -1,6 +1,7 @@
 import * as sessionApi from '@deepseek-ai/dsh-session'
 import { EVENT, PRESETS, active, interlock, maxSelection, projection, sameSelection, status } from './src/session.js'
 import { createController } from './src/controller.js'
+import { savedOutput } from './src/candidates.js'
 
 export const name = 'dsh-persistent-ssr'
 export const inject = [
@@ -74,7 +75,7 @@ export async function apply(ctx) {
   ctx.commands.register({
     definitionId: 'dsh-persistent-ssr', name: 'persistent',
     description: '持续执行与验证 · 开启、关闭、查看进展、停止或恢复当前任务',
-    input: { hint: 'on [分钟] | off | status | stop | resume' },
+    input: { hint: 'on [分钟] | off | status | best [编号] | stop | resume' },
     async handler({ agent, rawInput, signal }) {
       const fields = rawInput.trim().split(/\s+/).filter(Boolean)
       const menu = fields[0] === 'menu'
@@ -82,9 +83,16 @@ export async function apply(ctx) {
       const [action = 'status', limit, ...extra] = fields
       const error = text => ({ kind: 'error', text })
       if (action === 'status') return { kind: 'success', text: status(read(agent)) }
+      if (action === 'best' && !extra.length) {
+        try {
+          return { kind: 'success', text: savedOutput(read(agent).task, limit === undefined ? undefined : Number(limit)) }
+        } catch (err) {
+          return error(err.message)
+        }
+      }
       if (extra.length || !['on', 'off', 'stop', 'resume'].includes(action) ||
           (limit && (action !== 'on' || !/^\d+$/.test(limit) || +limit < 1 || +limit > 35791))) {
-        return error('用法：/persistent on [每个任务的分钟上限] | off | status | stop | resume')
+        return error('用法：/persistent on [每个任务的分钟上限] | off | status | best [编号] | stop | resume')
       }
       if (pending.has(agent)) return error('当前会话正在切换，请稍后再试。')
       pending.add(agent)

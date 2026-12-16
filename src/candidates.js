@@ -1,0 +1,59 @@
+import path from 'node:path'
+
+// Only keep selected local text outputs returned by DSH's own permitted edits.
+// No background filesystem access, directory traversal, or automatic rollback.
+const maxBytes = 256 * 1024
+const key = file => process.platform === 'win32' ? file.toLowerCase() : file
+
+export function outputs(files = []) {
+  if (files.length > 12) throw new Error('只选择关键文本成品，最多 12 个文件。')
+  return files.map(file => {
+    if (path.isAbsolute(file) || file.includes(':') || file.split(/[\\/]/).some(part => !part || part.startsWith('.')) ||
+        /(?:credentials?|secrets?|passwords?|private[_-]?key|\.pem)\b/iu.test(file) ||
+        !/\.(html?|css|scss|jsx?|mjs|tsx?|vue|svelte|svg|py|md|txt)$/iu.test(file)) {
+      throw new Error('artifacts 请列出工作区内非隐藏的相对文本成品路径，例如 index.html。')
+    }
+    return path.normalize(file)
+  })
+}
+
+export function remember(cache, task, cwd, value) {
+  if (!cwd || !task.artifacts?.length || !value) return
+  const changes = value.operations?.flatMap(op => op.changes || []) ?? [value]
+  for (const change of changes) {
+    if (!change.path) continue
+    const file = task.artifacts.find(p => key(path.resolve(cwd, p)) === key(path.resolve(cwd, change.path)))
+    if (!file) continue
+    const text = change.after
+    cache.set(file, typeof text === 'string' && Buffer.byteLength(text) <= maxBytes ? text : null)
+  }
+}
+
+export function retain(cache, task, version) {
+  const files = []
+  const missing = []
+  let remaining = maxBytes
+  for (const name of task.artifacts) {
+    const text = cache.get(name)
+    if (typeof text !== 'string' || Buffer.byteLength(text) > remaining) {
+      missing.push(name)
+    } else {
+      files.push({ name, text })
+      remaining -= Buffer.byteLength(text)
+    }
+  }
+  return { version, files, missing }
+}
+
+export function savedOutput(task, number) {
+  const kept = task?.snapshot
+  if (!kept) return '没有已保存的文本副本。版本标识不等于文件备份。'
+  if (number !== undefined) {
+    const file = kept.files[number - 1]
+    if (!file) throw new Error('请使用已留存文件的编号。')
+    return file.text
+  }
+  const list = kept.files.map(({ name }, i) => (i + 1) + '. ' + name)
+  if (kept.missing.length) list.push('未留存（非原生文本写入、已删除或超出容量）：' + kept.missing.join('、'))
+  return ['候选 ' + kept.version + ' · 已留存 ' + kept.files.length + ' 个文本文件', ...list].join('\n')
+}

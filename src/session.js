@@ -1,3 +1,5 @@
+import { savedOutput } from './candidates.js'
+
 export const PRESETS = new Set(['standard', 'ptc', 'cordis'])
 export const EVENT = 'plugin:dsh-persistent-ssr/state'
 export const LABELS = {
@@ -15,7 +17,8 @@ function view(state) {
   const phase = closing ? 'closing' : task?.end || task?.phase || 'idle'
   const checks = task?.checks || []
   return {
-    enabled, label: LABELS[phase], detail: task?.reason || task?.next || '',
+    enabled, label: LABELS[phase] + (task?.selfReview && SUCCESS.has(phase) ? '（仅自检）' : ''),
+    detail: task?.reason || task?.next || '',
     passed: checks.filter(item => item.status === 'pass').length, total: checks.length,
     running: task?.running || 0, resume: !closing && resumable(task),
   }
@@ -124,12 +127,29 @@ export function interlock(service, method, read) {
   }
 }
 
+export function delegationStatus(task) {
+  if (!task.checks.length) return '多智能体：待确认任务范围'
+  const counts = task.counts
+  const access = task.allowDelegation ? '允许，按需调用' : (task.restriction || '原任务计划禁止委派')
+  const totals = counts ? ' · 累计委派 ' + counts.delegated + ' · 独立探索 ' + counts.explored +
+    ' · 独立复核 ' + counts.reviewed : ''
+  return '多智能体：' + access + ' · 当前运行 ' + task.running + totals +
+    (task.reviewIssue ? '\n独立复核条件：' + task.reviewIssue : '')
+}
+
 export function status(state) {
   const { view, task } = state
   const limit = state.enabled && state.minutes ? ' · 每个任务上限 ' + state.minutes + ' 分钟' : ''
   const lines = ['DSH Persistent SSR：' + (state.enabled ? '已开启' : '已关闭') + limit]
   if (!task) return lines[0]
-  lines.push(view.label + ' · ' + view.passed + '/' + view.total + ' 已通过', task.goal || task.request)
+  lines.push(view.label + ' · 检查项 ' + view.passed + '/' + view.total + ' 已通过', task.goal || task.request,
+    delegationStatus(task))
+  for (const [kind, label] of [['hard', '硬性要求'], ['open', '成果质量']]) {
+    const checks = task.checks.filter(c => c.kind === kind)
+    if (checks.length) lines.push(label + '：' + checks.filter(c => c.status === 'pass').length + '/' + checks.length)
+  }
+  if (task.selfReview) lines.push('仅自检，未经独立复核：' + task.selfReview)
+  if (task.review) lines.push('独立意见：' + task.review.review.finding)
   if (task.limits) lines.push('限制：' + task.limits)
   for (const check of task.checks) {
     const label = { pass: '通过', fail: '未通过', pending: '待验证', unable: '无法验证' }[check.status]
@@ -138,9 +158,11 @@ export function status(state) {
       (check.version ? ' [' + check.version + '] ' + check.finding + proof : ''))
   }
   if (task.best) lines.push('最佳版本：' + task.best.version + ' · ' + task.best.basis)
+  if (task.snapshot) lines.push(savedOutput(task))
+  if (task.snapshot?.files.length) lines.push('查看文本副本：/persistent best 编号')
   if (task.attempts.length) lines.push('尝试记录：' + task.attempts.map(a =>
     a.route + '：' + a.result + (a.learning ? '，' + a.learning : '')).join('；'))
-  if (task.reason) lines.push('原因：' + task.reason)
-  if (task.next) lines.push('下一步：' + task.next)
+  if (task.reason && task.reason !== task.review?.review.finding && task.reason !== task.best?.basis) lines.push('依据：' + task.reason)
+  if (task.next && !SUCCESS.has(task.end)) lines.push('下一步：' + task.next)
   return lines.join('\n')
 }

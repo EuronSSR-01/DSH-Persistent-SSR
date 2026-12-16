@@ -91,7 +91,7 @@ window.__ModuleLoader__.load({
       return h('div', { className: 'dsp-dock' },
         h('span', { className: 'dsp-mark' }, 'DSH Persistent SSR'),
         h('span', { className: 'dsp-fill', role: 'status', title: error || state.detail },
-          error || state.label, state.total ? ' · ' + state.passed + '/' + state.total + ' 已通过' : '',
+          error || state.label, state.total ? ' · 检查项 ' + state.passed + '/' + state.total + ' 已通过' : '',
           state.running ? ' · ' + state.running + ' 项委派中' : '',
           state.resume && state.detail && !error ? ' · ' + state.detail : ''),
         state.resume && h('button', {
