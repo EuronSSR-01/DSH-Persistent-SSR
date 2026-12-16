@@ -1,0 +1,3 @@
+- insert:
+    - id: persistent-ssr
+      name: ./index.js
