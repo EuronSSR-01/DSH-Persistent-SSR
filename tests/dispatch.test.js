@@ -21,18 +21,19 @@ const llm = {
 
 // Pure contract recorder: records arguments and supplies deferred data only.
 // It has no access to a DSH runtime, network, model, worker or subprocess.
-function boundary(defaultRoute) {
+function boundary(defaultRoute, legacy = false) {
   const calls = []
   const changes = []
   const children = new Map()
   const ctx = {
     llm,
-    get: () => ({ defaultRoute: () => defaultRoute }),
+    get: () => legacy ? {} : { defaultRoute: () => defaultRoute },
     subagents: {
       capacityOf: () => ({ limit: 2, running: 0 }),
       resolveMaxDepth: () => 1,
       getProvider: () => ({
-        continuable: true, capabilities: { agentOptions: true, depthLimit: true, outputSchema: true },
+        ...(legacy ? { prepareContinuable() {} } : { continuable: true }),
+        capabilities: { agentOptions: true, depthLimit: true, outputSchema: true },
       }),
       startActivation(request) {
         const deferred = Promise.withResolvers()
@@ -99,6 +100,16 @@ test('全新和分支的委派请求都带 Max；独立路由同样生效；不�
     assert.match((await pool.collect([], signal))[0].error, /error/)
     assert.deepEqual(changes, [2, 1, 0])
   }
+})
+
+test('旧版 DSH 通过 prepareContinuable 表示本地委派；没有默认路由接口时沿用主模型和 Max', async () => {
+  const { pool, calls } = boundary(undefined, true)
+  await pool.start(task, [fresh, develop], signal)
+  assert.deepEqual(calls.map(c => c.request.provider), ['spawn', 'fork'])
+  for (const { request } of calls) {
+    assert.deepEqual(request.agentOptions, { ...route, reasoningEffort: 'max' })
+  }
+  await pool.cancel()
 })
 
 test('不支持 Max 的子任务不会启动；禁止委派、并发上限和路径冲突在派工前拒绝', async () => {

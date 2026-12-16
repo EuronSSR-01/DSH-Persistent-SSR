@@ -39,7 +39,9 @@ export function createController({ ctx, read, write, blocked }) {
     const tools = agent.ctx.tools
     const cleanups = []
     try {
-      cleanups.push(tools.restrict({ deny: restricted }))
+      // Older hosts reject unknown tool names. The execution guard below still covers late registrations.
+      const deny = restricted.filter(name => tools.get(name, agent))
+      if (deny.length) cleanups.push(tools.restrict({ deny }))
       cleanups.push(tools.guard(exec => {
         if (restricted.includes(exec.name)) return 'DSH Persistent SSR 负责续跑和派工，不能叠加调度器。'
         if (read(agent).closing) return 'DSH Persistent SSR 正在关闭。'

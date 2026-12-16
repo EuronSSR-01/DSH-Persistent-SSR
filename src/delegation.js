@@ -153,10 +153,11 @@ export class Delegations {
     const { id, spec, controller } = entry
     const provider = spec.context === 'fork' ? 'fork' : 'spawn'
     const backend = ctx.subagents.getProvider(provider)
-    if (!backend?.capabilities.agentOptions || !backend.capabilities.depthLimit || !backend.continuable ||
+    const continuable = backend?.continuable ?? typeof backend?.prepareContinuable === 'function'
+    if (!backend?.capabilities.agentOptions || !backend.capabilities.depthLimit || !continuable ||
         (review && !backend.capabilities.outputSchema)) throw new Error('DSH 未提供所需的本地委派能力：' + provider)
     const settings = ctx.get('subagentModelSelection')
-    const defaults = backend.agentRouteDefaults ?? settings?.defaultRoute()
+    const defaults = backend.agentRouteDefaults ?? settings?.defaultRoute?.()
     const route = defaults || agent.model.current()
     const combined = AbortSignal.any([signal, controller.signal])
     const agentOptions = await maxSelection(ctx.llm, route, spec.label, combined)

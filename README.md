@@ -2,13 +2,13 @@
 
 给 **DeepSeek Harness（DSH）** 的持续执行插件。打开一次，主智能体就会围绕当前任务记录验收标准、检查成果、追查失败原因，并在达标或确实无法继续时说明依据。
 
-[下载安装包 v0.1.0](https://github.com/EuronSSR-01/DSH-Persistent-SSR/raw/refs/heads/main/downloads/dsh-persistent-ssr-0.1.0.tgz) · [使用示例](#用一次真实操作验收) · [停止规则](#如何判断结果) · [MIT 许可](LICENSE)
+[下载安装包 v0.1.1](https://github.com/EuronSSR-01/DSH-Persistent-SSR/raw/refs/heads/main/downloads/dsh-persistent-ssr-0.1.1.tgz) · [使用示例](#用一次真实操作验收) · [停止规则](#如何判断结果) · [MIT 许可](LICENSE)
 
 ![DSH Persistent SSR 开启后，推理等级为 Max，原生团队协作开关置灰](docs/persistent.png)
 
 ## 快速开始
 
-适配 **DSH Web 0.3.0-rc.3**。插件使用该版本的会话存储、模型选择、Team、Goal 和子智能体接口。
+支持 **DSH Web 0.2.x（从 0.2.3-alpha.2 起）和 0.3.x（从 0.3.0-alpha.1 起）**。已经使用 0.3.0-rc.1 或 rc.2 的用户无需升级到 rc.3。
 
 1. 下载上方的 `.tgz` 安装包，保留压缩格式。
 2. 在 DSH 打开 **插件 → 添加插件 → 安装第三方插件**，粘贴安装包在本机的完整路径，点击 **安装 → 立即启用**。
@@ -17,7 +17,7 @@
 也可以在安装包所在目录运行：
 
 ```sh
-dsh plugin --profile web add ./dsh-persistent-ssr-0.1.0.tgz
+dsh plugin --profile web add ./dsh-persistent-ssr-0.1.1.tgz
 ```
 
 **用量提示：** 主会话和新建子任务默认使用 Max，按需并行和多次验证会增加模型用量。插件保留选定的提供方与模型，尊重子任务单独设置的模型路由。不支持 Max 时会说明原因，不会自行降档。关闭后恢复原来的推理强度；如果你曾手动调整，则保留新的选择。
@@ -96,7 +96,12 @@ npm pack
 
 [验收测试](tests/acceptance.test.js)覆盖指标、证据、纠偏和停止状态；[委派测试](tests/dispatch.test.js)通过内存记录器检查路由、Max、分工冲突、取消与回收。测试不需要模型密钥。
 
-界面截图来自隔离的 DSH Web 和本地离线模型适配器。实际子智能体的首个模型请求、并行效果及真实任务的质量提升尚未在线测量。
+在以下 DSH Web 版本中使用本地离线模型适配器，实测了安装、三种模式下的首步 Max、团队开关互斥、同轮纠偏和停止恢复：
+
+- 0.2.3-alpha.2、alpha.3、alpha.4
+- 0.3.0-alpha.1、rc.1、rc.2、rc.3
+
+其他符合范围的版本允许安装，但未经逐版验证。子智能体的首个在线模型请求、实际并行效果及真实任务的质量提升尚未在线测量。
 
 ## 许可
 

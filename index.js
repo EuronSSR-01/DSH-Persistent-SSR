@@ -1,4 +1,4 @@
-import { appendPluginRecord } from '@deepseek-ai/dsh-session-store'
+import * as sessionApi from '@deepseek-ai/dsh-session'
 import { EVENT, PRESETS, active, interlock, maxSelection, projection, sameSelection, status } from './src/session.js'
 import { createController } from './src/controller.js'
 
@@ -9,6 +9,8 @@ export const inject = [
 ]
 
 export async function apply(ctx) {
+  // DSH moved the same plugin record API into session-store in 0.2.3-alpha.4.
+  const appendPluginRecord = sessionApi.appendPluginRecord ?? (await import('@deepseek-ai/dsh-session-store')).appendPluginRecord
   const handle = await ctx.sessionProjections.register(projection)
   const read = agent => handle.stateOf(agent.session)
   const write = (agent, change) => appendPluginRecord(agent.session, EVENT, { id: agent.id, change })

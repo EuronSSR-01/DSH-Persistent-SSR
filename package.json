@@ -1,6 +1,6 @@
 {
   "name": "dsh-persistent-ssr",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "为 DeepSeek Harness 提供持续执行、证据验收、方向纠偏与按需多智能体协作。",
   "license": "MIT",
   "author": "EuronSSR-01",
@@ -20,9 +20,15 @@
     "./package.json": "./package.json"
   },
   "files": ["index.js", "src", "client.js", "icon.svg", "locale", "cordis.patch.yml", "README.md", "docs/persistent.png", "LICENSE"],
-  "engines": { "dsh": "0.3.0-rc.3" },
-  "peerDependencies": { "@deepseek-ai/dsh-session-store": "0.3.0-rc.3" },
-  "peerDependenciesMeta": { "@deepseek-ai/dsh-session-store": { "optional": true } },
+  "engines": { "dsh": "^0.2.3-alpha.2 || ^0.3.0-alpha.1" },
+  "peerDependencies": {
+    "@deepseek-ai/dsh-session": "^0.2.3-alpha.2 || ^0.3.0-alpha.1",
+    "@deepseek-ai/dsh-session-store": "^0.2.3-alpha.4 || ^0.3.0-alpha.1"
+  },
+  "peerDependenciesMeta": {
+    "@deepseek-ai/dsh-session": { "optional": true },
+    "@deepseek-ai/dsh-session-store": { "optional": true }
+  },
   "dsh": {
     "bundle": { "patch": "./cordis.patch.yml" },
     "client": {
