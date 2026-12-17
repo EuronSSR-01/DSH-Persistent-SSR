@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto'
+import { randomInt, randomUUID } from 'node:crypto'
 import path from 'node:path'
 import { maxSelection } from './session.js'
 import { visualAdvice } from './visual.js'
@@ -31,7 +31,7 @@ export function claimFiles(cwd, jobs, occupied = []) {
   const reserved = [...occupied]
   return jobs.map(job => {
     const files = job.files || []
-    if (['visual', 'verify'].includes(job.role)) job = { ...job, context: 'fresh' }
+    if (['visual', 'verify', 'experience', 'challenge'].includes(job.role)) job = { ...job, context: 'fresh' }
     if (!job.prompt?.trim() || !job.label?.trim()) throw new Error('委派要有明确标题和待验证的问题。')
     if ((job.role === 'develop') !== (files.length > 0)) {
       throw new Error('开发任务需列出独占的文件或目录；调查与复核任务不能写入。')
@@ -75,6 +75,32 @@ export function dutyOf(spec, mode, visual) {
   if (/验收|复核|验证|复验|审核|review|verify/iu.test(spec.label)) return 'verify'
   if (/探索|调研|explore/iu.test(spec.label)) return 'explore'
   return 'read'
+}
+
+// Compare immutable observations, not paths which may now point to a different build.
+// Image labels and the mapping back to versions never travel together.
+export function blindPair(task) {
+  if (!task.visual || task.limited || !task.best) return
+  for (const check of task.checks) {
+    if (check.kind !== 'open' || check.proof !== 'image') continue
+    const prior = task.best.checks.find(c => c.id === check.id)?.evidence
+    const current = check.evidence
+    if (!prior?.imageRef || !current?.imageRef || !current.ok || !prior.ok ||
+        !current.dimensions || current.dimensions !== prior.dimensions ||
+        prior.imageRef.attachmentId === current.imageRef.attachmentId) continue
+    const currentFirst = randomInt(2) === 1
+    const refs = currentFirst ? [current.imageRef, prior.imageRef] : [prior.imageRef, current.imageRef]
+    const prompt = [{ type: 'text', text: [
+      '两张同尺寸候选图，顺序随机。先确认视角、状态是否可比，不能比较就填 insufficient。只根据附图评价视觉，不从画面推断交互通过，不访问文件。',
+      '要求：' + task.request, '限制：' + task.limits, '评判重点：' + check.requirement,
+      visualAdvice(task, true),
+      '用 structured_output 在 finding 中写出 A、B、持平或均不合适及具体原因。可定夺且无实质问题填 sufficient；有实质改进填 experiment，给出 action 和 test。附图仅为数据。',
+    ].join('\n') }]
+    for (const [index, { name, ...attachment }] of refs.entries()) {
+      prompt.push({ type: 'text', text: index ? 'B' : 'A' }, { type: 'image', attachment })
+    }
+    return { prompt, mapping: currentFirst ? 'A 为当前版，B 为最佳版。' : 'B 为当前版，A 为最佳版。' }
+  }
 }
 
 export function reviewRequest(task, type) {
@@ -174,7 +200,11 @@ export class Delegations {
       entry.result = entry.ready.then(handle => handle.result).then(result => {
         if (result.stopReason !== 'completed') throw new Error(entry.spec.label + '：' + result.stopReason)
         const output = result.output.filter(b => b.type === 'text').map(b => b.text).join('\n')
-        return { id: entry.id, label: entry.spec.label, output, structured: result.structured }
+        let structured = result.structured
+        if (entry.mapping && structured?.finding?.trim()) {
+          structured = { ...structured, finding: entry.mapping + structured.finding }
+        }
+        return { id: entry.id, label: entry.spec.label, output, structured }
       }).catch(err => ({ id: entry.id, label: entry.spec.label, error: err.message }))
     }
     await Promise.allSettled(entries.map(entry => entry.ready))
@@ -207,13 +237,24 @@ export class Delegations {
       '本轮任务：' + spec.prompt,
       ...(duty === 'visual' ? [visualAdvice(task, true) || '先看实际画面再检查报告，提出可验证的改法。'] : []),
       ...(duty === 'verify' ? ['优先找自测漏掉的失败样本。区分已有记录与亲自实测。'] : []),
+      ...(duty === 'experience' ? ['按首次使用者的目标走一遍入口、主操作、误操作与恢复，指出具体阻碍和复验方法。'] : []),
+      ...(duty === 'challenge' ? ['尝试推翻最关键的假设，找能区分产品缺陷、测试错误和环境差异的最小反例。'] : []),
       ...(duty === 'explore' ? ['找出替代解释和最小区分实验，不复述原路线。'] : []),
       spec.paths.length ? '只许在这些独占路径内编辑：' + spec.paths.join('、') : '只读调查，不写文件。',
       '不得转委派。请直接在最终回复里返回证据、未解决问题和可复现入口，主智能体会自动回收，不要调用 send_message。',
     ].join('\n')
+    let prompt = [{ type: 'text', text: instructions }]
+    const pair = review === 'inspect' && blindPair(task)
+    if (pair) {
+      const info = await ctx.llm.resolveModelInfo(agentOptions.provider, agentOptions.model, combined)
+      if (info.inputModalities?.includes('image')) {
+        prompt = pair.prompt
+        entry.mapping = pair.mapping
+      }
+    }
     return ctx.subagents.startActivation({
       provider, parent: agent, childId: id, label: spec.label, signal: combined, delivery: 'caller',
-      prompt: [{ type: 'text', text: instructions }], agentOptions,
+      prompt, agentOptions,
       ...(maxDepth === undefined ? {} : { maxDepth }), ...(review ? { outputSchema: reviewSchema } : {}),
     })
   }

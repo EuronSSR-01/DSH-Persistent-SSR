@@ -45,8 +45,28 @@ export function retain(cache, task, version) {
   return { version, files, missing }
 }
 
+export function copyPath(name) {
+  if (!name.trim() || path.isAbsolute(name) || name.includes(':') ||
+      name.split(/[\\/]/u).some(p => !p || p.startsWith('.'))) {
+    throw new Error('copy 仅填写授权工作区内已另存的相对路径。')
+  }
+  return path.normalize(name)
+}
+
+export async function checkCopy(fs, cwd, copy, signal) {
+  if (!fs?.resolve || !fs.contains || !fs.stat || !cwd) return 'unverified'
+  const root = await fs.resolve(cwd, { signal })
+  const target = await fs.resolve(copy, { cwd, signal })
+  if (!fs.contains(root, target)) return 'missing'
+  const info = await fs.stat(target, signal)
+  return info?.type === 'file' || info?.type === 'directory' ? 'present' : 'missing'
+}
+
 export function savedOutput(task, number) {
   const kept = task?.snapshot
+  const external = task.best?.copy ? (task.best.copyVerified ? '另存时路径存在' : '模型记录的另存位置') +
+    '（恢复前核对文件）：' + task.best.copy : ''
+  if (!kept && external && number === undefined) return external
   if (!kept) return '没有已保存的文本副本。版本标识不等于文件备份。'
   if (number !== undefined) {
     const file = kept.files[number - 1]
@@ -54,6 +74,7 @@ export function savedOutput(task, number) {
     return file.text
   }
   const list = kept.files.map(({ name }, i) => (i + 1) + '. ' + name)
+  if (external) list.push(external)
   if (kept.missing.length) list.push('未留存（非原生文本写入、已删除或超出容量）：' + kept.missing.join('、'))
   return ['候选 ' + kept.version + ' · 已留存 ' + kept.files.length + ' 个文本文件', ...list].join('\n')
 }

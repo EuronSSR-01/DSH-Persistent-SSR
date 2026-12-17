@@ -1,5 +1,6 @@
 import { LABELS, SUCCESS } from './session.js'
-import { outputs } from './candidates.js'
+import { outputs, copyPath } from './candidates.js'
+import { nextVersion } from './continuation.js'
 import { deliveryMethod, visualPlan } from './visual.js'
 import { eligible, pending, since, specific, supports } from './evidence.js'
 export { mutations, receipt } from './evidence.js'
@@ -13,6 +14,12 @@ export function startTask(request, minutes, previous) {
     validationGap: null, lastWrite: 0, invalidated: {},
     best: null, stagnant: 0, escalated: false, review: null, running: 0, nudges: 0,
     revision: (previous?.revision || 0) + 1, inherited: previous?.checks || [],
+    ...(previous && {
+      counts: previous.counts, assignments: previous.assignments || [], fileVersions: previous.fileVersions || {},
+      reference: previous.best || previous.reference || null, snapshot: previous.snapshot || null,
+      earlier: previous.attempts.slice(-6), priorReview: previous.review || previous.priorReview || null,
+      priorArtifacts: previous.artifacts || [], serial: previous.serial, checkedAt: previous.serial,
+    }),
     deadline: minutes ? Date.now() + minutes * 60000 : 0,
   }
 }
@@ -30,8 +37,8 @@ export function plan(task, args, projectRule = '', capabilities = []) {
     const { requirement, test, kind, proof, comparison, target } = item
     requireText(requirement, '要求')
     requireText(test, '验证方法')
-    const marker = item.marker?.trim()
-    if (item.marker !== undefined && (proof !== 'tool' || !specific(marker))) {
+    const marker = proof === 'tool' ? item.marker?.trim() : undefined
+    if (marker !== undefined && !specific(marker)) {
       throw new Error('marker 仅用于 tool，请填写实际结果中可辨认本项的具体测试名或字段，不用通用通过字样。')
     }
     if (marker) {
@@ -40,14 +47,14 @@ export function plan(task, args, projectRule = '', capabilities = []) {
     }
     if (!!comparison !== Number.isFinite(target)) throw new Error('量化指标必须同时提供比较符和目标值。')
     if (comparison && proof !== 'tool') throw new Error('量化指标必须有实际测量记录。')
-    if (item.delivery && (kind !== 'hard' || proof !== 'tool')) throw new Error('使用入口须由 hard/tool 的实际验证支持。')
+    const delivery = !!item.delivery && kind === 'hard' && proof === 'tool'
     if (item.paths?.some(p => !p.trim() || /[*?]/u.test(p))) throw new Error('关联路径只填实际文件或目录。')
     const prior = task.inherited.find(c => c.id === item.reuse)
     if (item.reuse !== undefined) {
       if (!prior || prior.status !== 'pass' || prior.requirement !== requirement ||
           prior.test !== test || prior.kind !== kind || prior.proof !== proof ||
           prior.comparison !== comparison || prior.target !== target || prior.marker !== marker ||
-          !!prior.delivery !== !!item.delivery || JSON.stringify(prior.paths || []) !== JSON.stringify(item.paths || [])) {
+          !!prior.delivery !== delivery || JSON.stringify(prior.paths || []) !== JSON.stringify(item.paths || [])) {
         throw new Error('只能复用用户修正前已通过、标准和验证方法均未改变的条目。')
       }
       return { ...prior, id: index + 1 }
@@ -55,7 +62,7 @@ export function plan(task, args, projectRule = '', capabilities = []) {
     return {
       id: index + 1, requirement, test, kind, proof, status: 'pending',
       ...(item.paths?.length ? { paths: item.paths } : {}),
-      ...(item.delivery ? { delivery: true } : {}),
+      ...(delivery ? { delivery: true } : {}),
       ...(marker ? { marker } : {}), ...(comparison ? { comparison, target } : {}),
     }
   })
@@ -72,8 +79,12 @@ export function plan(task, args, projectRule = '', capabilities = []) {
   const quality = visualPlan(task.request, args, checks)
   const delivery = deliveryMethod(task.request, goal)
   if (delivery) {
-    const entry = checks.find(c => c.delivery || (c.kind === 'hard' && c.proof === 'tool' &&
-      /交付入口|入口可用|按说明|(?:用户|实际|双击|一键)(?:启动|打开)|命令行运行|最终文件|deliveryEntry/iu.test(c.requirement + c.test)))
+    const flagged = checks.filter(c => c.delivery)
+    const entry = checks.find(c => c.kind === 'hard' && c.proof === 'tool' &&
+      /交付入口|入口可用|按说明|(?:用户|实际|双击|一键)(?:启动|打开)|命令行运行|最终文件|deliveryEntry/iu.test(c.requirement + c.test + (c.marker || ''))) ||
+      (flagged.length === 1 && flagged[0])
+    // Bulk-tagging every functional test cannot establish an actual launch.
+    for (const check of flagged) if (check !== entry) delete check.delivery
     if (entry) entry.delivery = true
     else checks.push({ kind: 'hard', proof: 'tool', delivery: true, marker: 'deliveryEntry',
       requirement: '从用户实际入口验证交付成果', test: delivery })
@@ -86,7 +97,7 @@ export function plan(task, args, projectRule = '', capabilities = []) {
   }
   return {
     goal, limits, ...quality, delivery, capabilities, mandatory, complex: mandatory || !!args.complex, restriction, allowDelegation: !restriction,
-    artifacts: outputs(args.artifacts), checks, inherited: [], phase: 'work', nudges: 0,
+    artifacts: outputs(args.artifacts || task.priorArtifacts), checks, inherited: [], phase: 'work', nudges: 0,
     next: args.experiment?.trim() || checks[0].test,
   }
 }
@@ -198,14 +209,13 @@ function assessItem(task, check, item, version, changed) {
     ...(measured ? { observed: item.observed, gap } : {}) }
 }
 
-function assess(task, args) {
+function assess(task, args, problems) {
   const changed = args.version !== task.version || task.lastWrite > task.checkedAt
   const carry = new Set(args.unchanged || [])
   const submitted = new Map(args.checks.map(c => [c.id, c]))
   if (submitted.size !== args.checks.length ||
       [...submitted.keys(), ...carry].some(id => !task.checks.some(c => c.id === id)) ||
       [...carry].some(id => submitted.has(id))) throw new Error('请使用不重复的标准编号；变更项不能同时标记为不受影响。')
-  const problems = []
   const draft = []
   const checks = task.checks.map(check => {
     const item = submitted.get(check.id)
@@ -248,10 +258,19 @@ function assess(task, args) {
 
 function compare(task, checks, args) {
   const best = task.best
-  if (task.regression && task.lastWrite <= task.regression.at &&
+  if (task.regression?.uncertain) {
+    const fresh = checks.some(c => c.kind === 'open' && c.evidence?.n > task.regression.at)
+    const reviewed = task.review?.decision === 'inspect' && task.review.serial >= task.regression.at &&
+      task.review.review.verdict === 'sufficient'
+    if (!['better', 'equal'].includes(args.contrast?.verdict) || (!fresh && !reviewed)) {
+      return { issue: '上次尚不能择优。先用新观察或独立复核消除疑点，再提交 contrast 和具体依据。' }
+    }
+  } else if (task.regression && task.lastWrite <= task.regression.at &&
       !checks.some(c => c.kind === 'open' && c.evidence?.n > task.regression.at)) {
     return { issue: '已确认退步：' + task.regression.reason + '。请恢复或改进，再用新证据对照。' }
   }
+  if (args.contrast?.verdict === 'mixed') return { issue: '局部改善但存在退步：' + args.contrast.reason + '。保留最佳版，只合入有收益的部分再验证。' }
+  if (args.contrast?.verdict === 'uncertain') return { issue: '尚不能可靠择优：' + args.contrast.reason + '。换一种观察方法或同条件盲审，不能覆盖最佳版。' }
   if (args.contrast?.verdict === 'worse') {
     return { issue: '候选退步：' + args.contrast.reason + '。保留' + (best?.version || '原版') + '，以它为基础修复后复验。' }
   }
@@ -315,15 +334,19 @@ export function evaluate(task, args) {
   if (!task.checks.length) throw new Error('先调用 persistent_plan，不得在交付时反推验收标准。')
   const last = task.attempts.at(-1)
   const proposed = endings.has(args.decision)
+  const updated = task.lastWrite > task.checkedAt && last?.version === task.version
+  const version = task.draft?.version || (updated ? nextVersion(task) : task.version || 'v1')
   args = {
-    version: task.version || 'v1', route: last?.route || task.goal, hypothesis: last?.hypothesis || '',
+    version, route: last?.route || task.goal, hypothesis: last?.hypothesis || '',
     action: task.next || '核对当前成果', challenge: '', checks: [], ...args,
   }
   for (const key of ['version', 'route', 'result']) requireText(args[key], key)
+  const problems = []
   if (proposed || ['reroute', 'repair_test', 'review'].includes(args.decision) || task.phase === 'challenge' || args.challenge) {
-    requireText(args.challenge, 'challenge')
+    if (!args.challenge?.trim() && args.selfReview?.trim() && task.allowDelegation) args.challenge = args.selfReview
+    if (!args.challenge?.trim()) problems.push('请用 challenge 写出已实际核查的遗漏或反例；不需要重复执行测试。')
   }
-  const checks = assess(task, args)
+  const checks = assess(task, args, problems)
   const requested = args.decision
   if ((SUCCESS.has(requested) || requested === 'blocked' || requested === 'human') &&
       readyForHuman(task, args, checks)) {
@@ -356,7 +379,16 @@ export function evaluate(task, args) {
     from: task.checkedAt + 1, to: task.serial,
   }
   const attempts = [...task.attempts, attempt]
-  const best = improved ? { version: args.version, checks, basis: args.contrast?.reason || args.result, serial: task.serial } : task.best
+  const copy = args.copy ? copyPath(args.copy) : null
+  let best = task.best
+  const sameProduct = best?.version === args.version && task.lastWrite <= best.serial
+  if (improved) {
+    const location = copy || (sameProduct && best.copy)
+    best = { version: args.version, checks, basis: args.contrast?.reason || args.result,
+      serial: task.serial, ...(location ? { copy: location } : {}) }
+  } else if (copy && !comparison.issue && sameProduct) {
+    best = { ...best, copy }
+  }
   let validationGap = task.validationGap
   if (args.decision === 'repair_test') validationGap = task.serial
   else if (validationGap !== null && args.counterexample) {
@@ -368,7 +400,8 @@ export function evaluate(task, args) {
   }
   const patch = {
     checks, attempts, draft: null, version: args.version, checkedAt: task.serial,
-    regression: args.contrast?.verdict === 'worse' ? { at: task.serial, reason: args.contrast.reason } :
+    regression: ['mixed', 'worse', 'uncertain'].includes(args.contrast?.verdict) ?
+      { at: task.serial, reason: args.contrast.reason, uncertain: args.contrast.verdict === 'uncertain' } :
       comparison.issue && task.regression ? task.regression : null,
     best: validationGap === null ? best : null, stagnant, validationGap,
     nudges: 0, next: args.next || '', reason: '', phase: 'work', escalated: gained ? false : task.escalated,
@@ -408,7 +441,17 @@ export function evaluate(task, args) {
   if (task.delivery && proposed && checks.some(c => c.delivery && c.status !== 'pass')) {
     patch.next += ' 交付前：' + task.delivery
   }
+  if (task.visual && task.allowDelegation && task.best && args.contrast?.verdict === 'uncertain' &&
+      !unresolved && !task.regression?.uncertain) {
+    return { patch: { ...patch, phase: 'review' }, review: 'inspect' }
+  }
   if (missing && (comparison.issue || unresolved)) return { patch }
+  if (args.decision === 'handoff' || (missing && checks.some(c => c.delivery && c.status !== 'pass') &&
+      checks.every(c => c.delivery || c.status === 'pass' || (c.kind === 'open' && c.status === 'unable')))) {
+    patch.phase = 'handoff'
+    patch.next = [patch.next || task.delivery, '核对最终入口、交付文件和所需服务，整理已有记录。产品未变时只补缺项，确认后再提交最终决定。'].filter(Boolean).join(' ')
+    return { patch }
+  }
   const firstCandidate = task.complex && ['continue', 'fix'].includes(args.decision) && !task.inspected &&
     checks.some(c => (!task.visual || c.kind === 'open') && c.evidence?.ok && !c.evidence.write && supports(c.evidence, c))
   if (args.decision === 'review' || firstCandidate) {
@@ -444,7 +487,7 @@ export function evaluate(task, args) {
 export function describe(task) {
   if (task.end === 'human') return '等待人工验收。交付可审阅入口，指出未能感知的部分和人工检查方法；不宣称全部完成，不重复转换格式或改动成品。'
   if (task.end) return LABELS[task.end] + (task.selfReview ? '（仅自检，未独立复核）' : '') +
-    '。按此状态收尾：仅可查状态、更新清单、展示成果及用 job_kill 关闭本任务自启且不再需要的临时作业。' +
+    '。按此状态收尾：仅可查询状态与文件、更新清单、展示成果及用 job_kill 关闭本任务自启且不再需要的临时作业。' +
     (SUCCESS.has(task.end) ? '' : '这不是验收成功，交代缺口及恢复条件，不得宣称全部完成。')
   if (!task.checks.length) return '调用 persistent_plan 固定目标、限制和可观察标准。'
   const gaps = task.checks.filter(c => c.status !== 'pass').map(c => c.id + '. ' + c.requirement).join('；')

@@ -55,11 +55,16 @@ function workflow(t, request, reviews = []) {
   return {
     calls, ctx, events, agent, signal, guard, state: () => state,
     run: (name, args = {}) => tools.get('persistent_' + name).execute(args, { agent, signal }),
-    step: () => events.get('agent/pre-step')({
-      agent, messages: [], modelSelection: agent.model.current(), signal,
+    finish(kind = 'error') {
+      state = projection.apply(state, { type: 'turn/end', data: { reason: { kind } } })
+    },
+    resume: () => controller.resume(agent, signal),
+    step: (text = '') => events.get('agent/pre-step')({
+      agent, messages: text ? [{ source: { kind: 'user' }, content: [{ type: 'text', text }] }] : [],
+      modelSelection: agent.model.current(), signal,
     }, async () => ({ kind: 'enter', messages: [] })),
-    result(name, text, value = {}) {
-      events.get('tools/result')({ agent, signal, name, callId: 'call' + (state.task.serial + 1) }, {
+    result(name, text, value = {}, args = {}) {
+      events.get('tools/result')({ agent, signal, name, arguments: args, callId: 'call' + (state.task.serial + 1) }, {
         isError: false, value, content: [{ type: 'text', text }],
       })
     },
@@ -408,4 +413,145 @@ test('复核职责与自动裁决分开计数，主动视觉复核使用全新�
   await service.run('checkpoint', { ...done, checks: [pass(1)], keepJobs: ['user-server'] })
   assert.equal(service.state().task.end, 'completed')
   assert.ok(service.guard({ name: 'job_kill', arguments: { job_id: 'user-server' } }))
+})
+
+test('中断后继续、菜单恢复沿用同一目标；修改要求和换任务分开处理', async t => {
+  const w = workflow(t, '核对开机入口，禁止委派')
+  await w.run('plan', plan)
+  w.evidence(1)
+  await w.run('checkpoint', { decision: 'continue', result: '入口正常', learnings: '排除路径错误', checks: [pass(1)] })
+  for (const text of ['继续', '接着做吧。', '恢复任务']) {
+    w.finish()
+    assert.equal(w.state().view.resume, true)
+    const step = await w.step(text)
+    assert.match(step.messages.at(-1).content[0].text, /排除路径错误/)
+    assert.equal(w.state().task.revision, 1)
+    assert.equal(w.state().task.allowDelegation, false)
+    assert.equal(w.state().task.checks[0].evidence.n, 1)
+    assert.equal(w.state().task.end, '')
+  }
+  w.finish()
+  w.agent.status = 'idle'
+  let reminder
+  w.agent.steer = message => { reminder = message }
+  await w.resume()
+  assert.match(reminder.content[0].text, /不要重新立项/)
+  w.finish()
+  await w.step('继续，另外确认退出按钮')
+  assert.equal(w.state().task.reference.version, 'v1')
+  assert.equal(w.state().task.earlier.length, 1)
+  await w.run('plan', { ...plan, checks: [{ ...check, reuse: 1 }, { ...check, test: '退出程序' }] })
+  assert.deepEqual(w.state().task.checks.map(c => c.status), ['pass', 'pending'])
+  w.finish()
+  await w.step('继续优化退出提示')
+  assert.match(w.state().task.request, /核对开机入口.*\n.*另外确认退出按钮.*\n.*继续优化退出提示/)
+  await w.step('新任务：写封信')
+  assert.equal(w.state().task.goal, '')
+  assert.equal(w.state().task.inherited.length, 0)
+  assert.equal(w.state().task.request, '新任务：写封信')
+})
+
+test('重做一版保留最佳副本，当前验收清零；附加限制重新核对权限', async t => {
+  const w = workflow(t, '核查入口')
+  await w.run('plan', { ...plan, artifacts: ['index.html'] })
+  w.edit('首版')
+  w.evidence(2)
+  w.ctx.get = key => key === 'fs' ? {
+    resolve: async file => file, contains: () => true,
+    stat: async file => file === path.normalize('versions/one') ? { type: 'directory' } : undefined,
+  } : undefined
+  assert.match(await w.run('checkpoint', { ...done, checks: [pass(1)], copy: 'missing' }), /未找到/)
+  await w.run('checkpoint', { ...done, checks: [pass(1)], copy: 'versions/one' })
+  w.finish('completed')
+  await w.step('重新做一版')
+  assert.match(await w.run('best'), /路径存在/)
+  assert.equal(w.state().task.version, 'v2')
+  assert.equal(w.state().task.best.version, 'v1')
+  assert.equal(w.state().task.checks[0].status, 'pending')
+  assert.equal(await w.run('best', { number: 1 }), '首版')
+  assert.match(await w.run('best'), /versions[\\/]one/)
+  assert.match(await w.run('checkpoint', { ...done, checks: [pass(1, 2)] }), /过期/)
+  await w.step('再做一版，禁止委派')
+  await w.run('plan', plan)
+  assert.equal(w.state().task.allowDelegation, false)
+})
+
+test('过程目录验证与索引不重置检测；脚本或外部改动已追踪源码时局部失效', async t => {
+  const w = workflow(t, '测试图表与警告')
+  const versions = { 'src/chart.js': '1', 'src/alarm.js': '1' }
+  w.ctx.get = name => name === 'fs' ? {
+    resolve: async file => file, contains: () => true,
+    stat: async file => ({ type: 'file', version: versions[file] }),
+  } : undefined
+  await w.run('plan', { ...plan, checks: [
+    { ...check, marker: 'chartHover', paths: ['src/chart.js'] },
+    { ...check, marker: 'alarmFocus', paths: ['src/alarm.js'] },
+  ] })
+  const run = name => w.result('pwsh', 'chartHover: 19/19\nalarmFocus: 3/3', { exitCode: 0 },
+    { workdir: '过程文件', command: 'node verify-main.cjs > ' + name + '.log 2>&1; $code=$LASTEXITCODE; Write-Output $code' })
+  run('first')
+  await w.run('checkpoint', { decision: 'continue', result: '首验通过', checks: [pass(1), pass(2)] })
+  run('second')
+  assert.match((await w.step()).messages.at(-1).content[0].text, /复用/)
+  w.result('apply_patch', '', { operations: [{ changes: [{ path: '过程文件/验收索引.md' }] }] })
+  assert.deepEqual(w.state().task.checks.map(c => c.status), ['pass', 'pass'])
+  assert.equal(w.state().task.lastWrite, 0)
+  versions['src/chart.js'] = '2'
+  assert.match(await w.run('checkpoint', { ...done, checks: [pass(1, 1)] }), /过期/)
+  assert.deepEqual(w.state().task.checks.map(c => c.status), ['pending', 'pass'])
+  w.finish()
+  versions['src/alarm.js'] = '2'
+  await w.step('继续')
+  assert.deepEqual(w.state().task.checks.map(c => c.status), ['pending', 'pending'])
+})
+
+test('首稿允许单独整理记录，不允许混入产品变更；交付阶段仍可验入口，终态禁止继续执行命令', async t => {
+  const w = workflow(t, '交付 3D 网页，禁止委派')
+  await w.run('plan', { ...plan, complex: true, checks: [
+    { ...check, requirement: '图表取值', test: '悬停', marker: 'chartHover', delivery: true },
+    { ...check, requirement: '实际打开', marker: 'openBrowser', delivery: true },
+    { ...check, kind: 'open', proof: 'image', marker: 'bad', delivery: true },
+  ] })
+  assert.deepEqual(w.state().task.checks.filter(c => c.delivery).map(c => c.id), [2])
+  assert.equal(w.state().task.checks[2].marker, undefined)
+  w.edit('产品')
+  w.evidence(2)
+  await w.step()
+  const patch = input => w.guard({ name: 'apply_patch', arguments: { input } })
+  const index = '*** Update File: 过程文件/验收索引.md'
+  assert.equal(patch(index), undefined)
+  assert.ok(patch(index + '\n*** Update File: src/main.js'))
+  w.result('pwsh', 'chartHover: 19/19')
+  assert.match(await w.run('checkpoint', { ...done, checks: [pass(1), pass(3, 2, '前景轮廓清晰')] }), /交付检查/)
+  assert.equal(w.guard({ name: 'pwsh' }), undefined)
+  w.result('pwsh', 'openBrowser: HTTP 200')
+  await w.run('checkpoint', { ...done, selfReview: '小屏点击核对', checks: [pass(2)] })
+  assert.equal(w.state().task.end, 'completed')
+  assert.ok(w.guard({ name: 'pwsh' }))
+  assert.equal(w.guard({ name: 'job_list' }), undefined)
+  assert.equal(w.guard({ name: 'run_code', arguments: { code: 'await tools.read({"file_path":"README.md"})' } }), undefined)
+})
+
+test('同尺寸的两张不同候选照片盲评，不能用含糊结论覆盖最佳版', async t => {
+  const w = workflow(t, '比较两版画面', [enough])
+  w.ctx.llm.resolveModelInfo = async () => ({ inputModalities: ['text', 'image'], reasoning: { efforts: [{ id: 'max' }] } })
+  await w.run('plan', { ...plan, visual: true, checks: [{ ...check, proof: 'image', kind: 'open' }] })
+  const observe = (n, name) => w.evidence(n, { dimensions: '1920×1080', imageRef: { attachmentId: 'photo-' + n, name } })
+  w.edit('one')
+  observe(2, 'best.png')
+  await w.run('checkpoint', { decision: 'continue', result: '主创最喜欢的版本', checks: [pass(1, 2, '层次清楚')] })
+  w.edit('two')
+  observe(4, 'candidate.png')
+  await w.run('checkpoint', { ...done, checks: [pass(1, 4, '灯光更亮')],
+    contrast: { verdict: 'uncertain', reason: '不确定是否过曝' } })
+  const prompt = w.calls[0].prompt
+  assert.deepEqual(prompt.filter(b => b.type === 'image').map(b => b.attachment.attachmentId).sort(), ['photo-2', 'photo-4'])
+  assert.doesNotMatch(JSON.stringify(prompt), /主创最喜欢|过曝|best.png|candidate.png/)
+  assert.match(w.state().task.review.review.finding, /为当前版/)
+  await w.run('checkpoint', done)
+  assert.equal(w.state().task.end, '')
+  assert.equal(w.state().task.best.version, 'v1')
+  await w.run('checkpoint', { ...done, contrast: { verdict: 'better', reason: '暗部可见，亮部仍有层次' } })
+  assert.equal(w.state().task.best.version, 'v2')
+  assert.equal(w.state().task.end, 'completed')
 })

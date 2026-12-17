@@ -60,21 +60,49 @@ export function visualPlan(request, args, checks) {
         test: '完整观看运动过程，缺少观看能力时标 unable，留下可审阅入口。' })
     }
   }
-  return { visual, profiles: limited ? [] : profiles, limited }
+  const direction = args.direction?.trim() || art[0]?.requirement || args.goal
+  return { visual, profiles: limited ? [] : profiles, limited, animated, direction }
 }
 
 export function visualAdvice(task, blind = false) {
   if (!task.visual) return ''
   if (task.limited) return '只核查受改动影响的画面，保持原设计。'
-  const focus = methods.filter(([name]) => task.profiles?.includes(name))
-    .map(([name, , method]) => name + '：' + method)
-  return [
-    blind
-      ? '独立盲审：先看实际画面再看报告。第一眼看到什么？去掉文字后主体还成立吗？指出最影响质量的一处，能删则删；给出观察、可能原因、可执行改法与同条件验证。无实质缺口时不为偏好返工。'
-      : '先按用户风格确定主角、情绪、视线顺序和要避免的干扰。方向有疑点才做低成本试验，不强制多稿。先看真实候选，保留可恢复的最佳版再改。完整工程或二进制另存到授权路径。',
-    ...focus,
-    '在允许且有工具时，用缩略图、灰度/曝光、色彩分布、边界或连续帧定位问题，不用数字代替审美。只改变有依据的因素，同输入同尺寸择优；无收益时保留更简单稳定的版本。',
+  const selected = methods.filter(([name]) => task.profiles?.includes(name))
+  const focus = selected.map(([name, , method]) => name + '：' + method)
+  if (blind) return [
+    '独立盲审：先看实际画面再看报告。第一眼记住什么？遮住文案主体是否成立？按构图、光色、造型材质、信息交互、情绪完成度，找出最影响用途的一处。',
+    '优先修整体；说明观察、原因、可以删掉的干扰和同条件验证。若方向本身不成立，给出不同构思；无实质缺口不按个人偏好返工。',
+    ...focus.slice(0, 2),
   ].join('\n')
+  return [
+    '创作意图：' + task.direction + '。确定主角、情绪、阅读顺序、记忆点和一项明确不做的干扰，尊重用户给定风格。',
+    '方向不明时先用小稿、灰模或关键帧比较两种构想。改变构图、主光或叙事关系，不只换色。参考限定时先对齐原作，不擅换风格。方向成立就深入做一版。',
+    '在可用材料中找可借鉴的表现手法。做一次减法对照，看去掉次要高光、装饰或运动后主体是否更鲜明。大改前保留可恢复副本，完整工程或二进制另存到授权路径。',
+    ...focus,
+    task.animated && '从冷启动记录渲染器 renderer 及连续帧相对启动时刻 frameTimesMs=[…]，检查初始化是否吞掉开场；另测稳定段、转场和中断。软件渲染先排查环境，不代替硬件性能结论。',
+  ].filter(Boolean).join('\n')
+}
+
+export function qualityAdvice(task) {
+  const goal = task.goal
+  const advice = []
+  if (/研究|调研|调查|论证|文献/u.test(goal)) advice.push('核对原始来源、时间和适用条件，找能推翻结论的证据，分开事实与推断。')
+  if (/数据分析|统计|预测|报表/u.test(goal)) advice.push('回溯原始口径、单位、异常值和分母；换一个合理假设，看结论是否改变。')
+  if (/写作|(?:写|撰|交付|编制|起草|制作|改进|润色|优化|编辑|改写).{0,16}(?:文章|文案|演讲稿|报告|说明书|文档)/u.test(goal)) advice.push('从读者要做的决定出发，首段给判断，用具体细节换掉套话，删去重复论证。')
+  if (/音频|音乐|交响乐|配乐|歌曲/u.test(goal)) advice.push('按乐段比较主题发展、节奏与动态；实测削波和静音段，主观听感另验。')
+  if (!task.visual && /开发|实现|编程|修复|重构|脚本|软件|接口|插件/u.test(goal)) advice.push('先用最小输入复现，再从真实调用入口验证主路径和关键失败分支；检查旧调用兼容性、性能瓶颈和能删掉的复杂度。')
+  return advice.slice(0, 2).join('\n')
+}
+
+export function iterationAdvice(task, args) {
+  if (!task.visual || task.limited) return ''
+  if (args.decision === 'reroute' || task.stagnant >= 2) {
+    return '如果多轮微调无收益，换构图、光线组织或叙事视角做小样，而非继续堆特效。'
+  }
+  if (args.decision === 'fix' || args.contrast?.verdict === 'mixed') {
+    return '先修影响最大的层次。试着降低次要亮点、标签密度或持续运动，用同尺寸前后稿确认主体更清楚且没有丢失必要信息。'
+  }
+  return ''
 }
 
 // Require an actual handoff only for deliverables, not for a discussion or a local investigation.
@@ -105,5 +133,6 @@ export function candidateAdvice(task, entry) {
     : methods.includes('3D') ? '若主体不清，固定模型只试机位或曝光，比较轮廓和遮挡。'
       : methods.includes('动效') ? '检查起止与转折时刻、速度和帧间跳变，不凭静帧判断节奏。'
         : '看缩小后第一眼的焦点及原尺寸细节，优先删减干扰。'
-  return size + test + '只针对明确短板试改；没有实质收益就收尾。'
+  return size + '先看第一眼与整体构图，再看光色、造型材质、信息交互和情绪。' + test +
+    '缩略图或模糊灰度图定位视觉竞争，局部放大复查。尝试删减干扰，同条件择优；没有实质收益就收尾。'
 }

@@ -4,7 +4,7 @@ import { savedOutput } from './candidates.js'
 export const PRESETS = new Set(['standard', 'ptc', 'cordis'])
 export const EVENT = 'plugin:dsh-persistent-ssr/state'
 export const LABELS = {
-  idle: '等待任务', plan: '确认目标', work: '执行与取证', challenge: '复查假设',
+  handoff: '交付检查', idle: '等待任务', plan: '确认目标', work: '执行与取证', challenge: '复查假设',
   explore: '重新探索', compare: '比较不同路线', review: '复核停止依据', closing: '正在收回委派',
   completed: '完成', quality: '达到合理质量', human: '等待人工验收', blocked: '能力或条件受阻',
   exhausted: '探索耗尽', stopped: '用户或资源限制停止', interrupted: '任务中断，等待确认恢复',
@@ -58,8 +58,10 @@ export const projection = {
     if (event.type === EVENT && event.ignorable === true && event.data?.id === state.id && event.data.change) {
       const { change } = event.data
       if (change.receipt) {
-        if (!active(state.task)) return state
-        return update(state, { task: recordReceipt(state.task, change.receipt) })
+        if (!active(state.task) && !(state.task && change.receipt.tool === 'workspace_change')) return state
+        const task = recordReceipt(state.task, change.receipt)
+        if (change.versions) task.fileVersions = { ...task.fileVersions, ...change.versions }
+        return update(state, { task })
       }
       if (change.patch) return update(state, { task: { ...state.task, ...change.patch } })
       return update(state, change)
@@ -126,7 +128,7 @@ export function interlock(service, method, read) {
   }
 }
 
-const duties = { read: '调查', explore: '探索', develop: '开发', visual: '视觉复核', verify: '功能复核', stop: '停止复核' }
+const duties = { experience: '体验复核', challenge: '独立质疑', read: '调查', explore: '探索', develop: '开发', visual: '视觉复核', verify: '功能复核', stop: '停止复核' }
 
 export function delegationStatus(task) {
   if (!task.checks.length) return '多智能体：待确认任务范围'
@@ -157,6 +159,7 @@ export function status(state) {
     const checks = task.checks.filter(c => c.kind === kind)
     if (checks.length) lines.push(label + '：' + checks.filter(c => c.status === 'pass').length + '/' + checks.length)
   }
+  if (task.direction) lines.push('创作意图：' + task.direction)
   if (task.profiles?.length) lines.push('视觉方法：' + task.profiles.join('、'))
   if (task.draft?.checks.length) lines.push('已暂存，待补验：' + task.draft.checks.map(c => c.id).join('、'))
   if (task.selfReview) lines.push('仅自检，未经独立复核：' + task.selfReview)
@@ -170,7 +173,7 @@ export function status(state) {
       (check.version ? ' [' + check.version + '] ' + check.finding + proof : ''))
   }
   if (task.best) lines.push('最佳版本：' + task.best.version + ' · ' + task.best.basis)
-  if (task.snapshot) lines.push(savedOutput(task))
+  if (task.best?.copy || task.snapshot) lines.push(savedOutput(task))
   if (task.snapshot?.files.length) lines.push('查看文本副本：/persistent best 编号')
   if (task.attempts.length) lines.push('尝试记录：' + task.attempts.map(a =>
     a.route + '：' + a.result + (a.learning ? '，' + a.learning : '')).join('；'))

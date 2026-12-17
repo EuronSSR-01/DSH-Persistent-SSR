@@ -19,9 +19,9 @@ const finding = object({
 
 const definitions = {
   persistent_plan: {
-    description: '固定目标、授权边界和验收方法。复杂任务设 complex；高风险或必须独立复核设 mandatoryReview。仅遇明确禁止委派的项目规则才填 projectRule 原文。视觉创作设 visual，静态、动态感受分列 open；动效行为单列 hard/tool。用户交付入口的实测标 delivery:true。paths 可列影响该项的实际产品文件或目录，不确定时省略。交互及量化检查用 tool，marker 填真实结果中的专属测试名或字段，如 chartHover；未填则匹配 test 或 requirement 原文。量化再填 comparison、target。reason 只用于文字推理。artifacts 仅选可留存的非敏感文本成品相对路径。用户改口可用 reuse 指明不变标准。',
+    description: '固定目标、授权边界和验收方法。复杂任务设 complex；高风险或必须独立复核设 mandatoryReview。仅遇明确禁止委派的项目规则才填 projectRule 原文。视觉创作设 visual，direction 可简述主角、情绪、阅读顺序和应舍弃的干扰。静态、动态感受分列 open；动效行为单列 hard/tool。用户交付入口的实测标 delivery:true。paths 可列影响该项的实际产品文件或目录，不确定时省略。交互及量化检查用 tool，marker 填真实结果中的专属测试名或字段，如 chartHover；未填则匹配 test 或 requirement 原文。量化再填 comparison、target。reason 只用于文字推理。artifacts 仅选可留存的非敏感文本成品相对路径。用户改口可用 reuse 指明不变标准。',
     parameters: object({
-      goal: str, limits: str, complex: bool, mandatoryReview: bool, projectRule: str, visual: bool,
+      goal: str, limits: str, complex: bool, mandatoryReview: bool, projectRule: str, visual: bool, direction: str,
       artifacts: array(str), experiment: str, checks: array(criterion),
     }, ['goal', 'limits', 'checks']),
   },
@@ -34,18 +34,18 @@ const definitions = {
     parameters: object({ number: int }, []),
   },
   persistent_checkpoint: {
-    description: '提交变化项，未变版本和路线可省略。checks 写 id、status、finding；唯一有效证据自动匹配，多条时指定 receipt；量化填 observed。按返回提示只补缺口。仅未受影响的旧项可用 unchanged。contrast 对比最佳版并说明依据，效果相当且新版更简洁稳定时填 simpler:true。关键方向用 review；复核、纠偏或结束时填 challenge。禁止委派时 selfReview 写反例复查过程。仅剩无法感知的质量项且无其他实测时，artifactReceipt 指向媒体或含文件名与时长、尺寸的探测记录。用户使用中的本任务服务用 keepJobs 标明作业 ID。以返回状态为准。',
+    description: '提交变化项，未变版本和路线可省略。checks 写 id、status、finding；唯一有效证据自动匹配，多条时指定 receipt；量化填 observed。按返回提示只补缺口。仅未受影响的旧项可用 unchanged。contrast 对比最佳版并说明依据。局部得失用 mixed，无法可靠择优用 uncertain；持平且更简洁稳定时填 simpler:true。关键方向用 review；复核、纠偏或结束时填 challenge。禁止委派时 selfReview 写反例复查过程。仅剩无法感知的质量项且无其他实测时，artifactReceipt 指向媒体或含文件名与时长、尺寸的探测记录。交付前需要查入口、整理记录时先用 handoff。多文件或二进制另存至授权工作区后可用 copy 标注可恢复的相对路径。用户使用中的本任务服务用 keepJobs 标明作业 ID。以返回状态为准。',
     parameters: object({
-      keepJobs: array(str), version: str, route: str, hypothesis: str, action: str, result: str, challenge: str,
+      keepJobs: array(str), copy: str, version: str, route: str, hypothesis: str, action: str, result: str, challenge: str,
       checks: array(finding), unchanged: array(int), counterexample: int, artifactReceipt: int, learning: str, next: str,
-      selfReview: str, contrast: object({ verdict: choices('better', 'equal', 'worse'), reason: str, simpler: bool }, ['verdict', 'reason']),
-      decision: choices('continue', 'fix', 'review', 'repair_test', 'reroute', 'completed', 'quality', 'human', 'blocked', 'exhausted'),
+      selfReview: str, contrast: object({ verdict: choices('better', 'equal', 'mixed', 'worse', 'uncertain'), reason: str, simpler: bool }, ['verdict', 'reason']),
+      decision: choices('continue', 'handoff', 'fix', 'review', 'repair_test', 'reroute', 'completed', 'quality', 'human', 'blocked', 'exhausted'),
     }, ['result', 'decision']),
   },
   persistent_delegate: {
-    description: '按需派发一组独立任务，返回 id 后继续自己的工作。fresh 全新调查，fork 继承已完成轮次；prompt 需补本轮事实。read 只读调查，explore 探索，visual 新上下文美术盲审，verify 功能反例复查；只传问题和证据入口，不透露预设结论。develop 用 files 明确互不重叠的独占写入范围，测试和整合由主智能体负责。',
+    description: '按需派发一组独立任务，返回 id 后继续自己的工作。fresh 全新调查，fork 继承已完成轮次；prompt 需补本轮事实。read 只读调查，explore 探索，visual 新上下文美术盲审，verify 专业技术复查，experience 用户体验，challenge 独立质疑；只传问题和证据入口，不透露预设结论。develop 用 files 明确互不重叠的独占写入范围，测试和整合由主智能体负责。',
     parameters: object({ jobs: array(object({
-      label: str, prompt: str, role: choices('read', 'develop', 'explore', 'visual', 'verify'), context: choices('fresh', 'fork'), files: array(str),
+      label: str, prompt: str, role: choices('read', 'develop', 'explore', 'visual', 'verify', 'experience', 'challenge'), context: choices('fresh', 'fork'), files: array(str),
     }, ['label', 'prompt', 'role', 'context'])) }),
   },
   persistent_collect: {
@@ -92,6 +92,10 @@ export function registerTools(agent, run) {
             args = { ...args }
             delete args.allowDelegation
           }
+          if (name === 'persistent_checkpoint' && typeof args?.learnings === 'string' && args.learning === undefined) {
+            const { learnings, ...rest } = args
+            args = { ...rest, learning: learnings }
+          }
           check(spec.parameters, args, name)
           exec.signal.throwIfAborted()
           return run(name, args, exec.signal)
@@ -109,9 +113,9 @@ export const POLICY = [
   'DSH Persistent SSR 已开启。遵循用户原话和权限，目标达成即交付；不为用满时间继续。下列工具在 PTC 下由 run_code 的程序工具接口调用。',
   '先用 persistent_plan 固定本次授权、硬要求与实际质量目标，简单任务只填必需项。支付、数据安全等高风险必须设 mandatoryReview。只讨论或只读时不得实施。不得自行发布、扣费或扩大权限。',
   '功能用真实路径和失败样本。命令和报告应输出逐项测试名（marker）和实测结果，不得只打印标签、列文件或用一张截图证明交互。persistent_status 的 matches 是可核对的标准编号。质量用 open 写出具体表现，看设计主体、听音频、看动画运动；规格和抽帧不代替感官检查，缺能力标 unable。研究看来源反例，文案看受众与表达，数据看原始口径与推断。',
-  '先快速验证方向；局部修改只复验相关路径，收尾再核对集成与用户实际入口。避免重复全量测试。测试脚本故障先隔离故障；验证脚本和过程文件与产品分开放。交付服务不可作为临时作业关闭。',
+  '先快速验证方向；局部修改只复验相关路径。交付前用 handoff 核对最终入口、服务与记录；已核对齐全可直接提交停止决定。交付内容改变需复验。避免重复全量测试。测试脚本故障先隔离故障；验证脚本和过程文件与产品分开放。交付服务不可作为临时作业关闭。',
   '默认按需 persistent_delegate，禁止时不派工；暂时独做不等于项目禁止。分开写入范围，persistent_collect 后亲查。不要打开 Team。',
   '首个可用候选、大改前、受挫和结束时用 persistent_checkpoint。必要时 persistent_status 核对证据。对照原要求和最佳版，退步则用 persistent_best 找回已留存文本，其他成品保留不同输出路径。恢复前核对用户修改，禁止覆盖。',
   '实现问题 fix；验证错了 repair_test，用已知坏样本验证检测力；方向被推翻 reroute；持续改善 continue，不要按失败总数放弃。停止须质疑遗漏和是否还有区分性实验。',
-  'completed 全部通过；quality 硬要求通过且开放目标只有偏好差异；human 仅剩无法感知的开放质量项，留下可审阅入口；blocked 缺明确条件（列出恢复条件）；exhausted 多条路线均已验证仍无有效路径。后面三种不是成功。以工具实际裁决为准。用户改变要求以最新为准；被要求暂停时不得自行恢复。',
+  'completed 全部通过；quality 硬要求通过且开放目标只有偏好差异；human 仅剩无法感知的开放质量项，留下可审阅入口；blocked 缺明确条件（列出恢复条件）；exhausted 多条路线均已验证仍无有效路径。后面三种不是成功。以实际裁决为准，停止后直接交付，勿再跑命令。用户改变要求以最新为准；被要求暂停时不得自行恢复。',
 ].join('\n')
