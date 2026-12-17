@@ -1,8 +1,8 @@
 import { randomUUID } from 'node:crypto'
-import { active, resumable, delegationStatus } from './session.js'
+import { active, resumable, delegationStatus, release } from './session.js'
 import { startTask, plan, evaluate, receipt, describe, mutations, suggestions, projectRestriction, EvidenceGap, candidate } from './task.js'
-import { remember, retain, savedOutput, checkCopy } from './candidates.js'
-import { Delegations, reviewRequest, reviewResult, scopeChild } from './delegation.js'
+import { remember, retain, savedOutput, checkCopy, capture, historyOf, copyPath } from './candidates.js'
+import { Delegations, blindPair, preference, reviewRequest, reviewResult, scopeChild } from './delegation.js'
 import { POLICY, registerTools } from './tools.js'
 import { candidateAdvice, visualAdvice, qualityAdvice, iterationAdvice } from './visual.js'
 import { inspectImage, timingAdvice } from './diagnostics.js'
@@ -33,6 +33,17 @@ function closingCall(exec, jobs) {
   const call = /^\s*(?:inspect\(\s*|return\s+)?await\s+tools\.(persistent_status|todo_write|job_kill|job_list|list|ls|read)\(\s*(\{[\s\S]*\})\s*\)\s*\)?\s*;?\s*$/u.exec(exec.arguments.code)
   if (!call) return false
   try { return closingCall({ name: call[1], arguments: JSON.parse(call[2]) }, jobs) } catch { return false }
+}
+
+// A blind vote cannot erase known regressions or settle other image checks.
+function resolveContrast(choice, owner, checks, regression) {
+  const { verdict, reason, action, test } = choice
+  if (verdict === 'unavailable' || ['worse', 'mixed'].includes(owner?.verdict)) return
+  if (['better', 'equal'].includes(verdict)) {
+    if (checks.filter(c => c.kind === 'open' && c.proof === 'image').length !== 1) return
+    if (owner ? !(verdict === 'equal' && owner.verdict === 'better') : regression) return
+  }
+  return { verdict, reason: [reason, action, test].filter(Boolean).join('；') }
 }
 
 function repeatHint(record, entry, exec) {
@@ -244,6 +255,20 @@ export function createController({ ctx, read, write, blocked }) {
     }
   }
 
+  async function compareImages(record, task, pair, signal) {
+    if (task.choice?.key === pair.key) return { ...task.choice, version: task.version }
+    const spec = { label: '同条件盲评', role: 'visual', context: 'fresh', prompt: '仅按附图比较', pair }
+    try {
+      const [job] = await record.pool.start(task, [spec], signal, 'pair')
+      const [report] = await record.pool.collect([job.id], signal)
+      if (report.error) throw new Error(report.error)
+      return { ...preference(pair, report.structured, task.version), at: task.serial }
+    } catch (err) {
+      signal.throwIfAborted()
+      return { key: pair.key, version: task.version, against: pair.against, reason: err.message, verdict: 'unavailable' }
+    }
+  }
+
   function rememberReports(agent, reports) {
     const task = current(agent)
     if (!task?.assignments || !reports.length) return
@@ -260,6 +285,7 @@ export function createController({ ctx, read, write, blocked }) {
     if (name === 'persistent_status') {
       const changed = (args.version && args.version !== task.version) || task.lastWrite > task.checkedAt
       return JSON.stringify({
+        release, creative: task.creative, planIdea: task.planIdea, history: historyOf(task), choice: task.choice,
         goal: task.goal, limits: task.limits, checks: task.checks.map(check => ({
           ...check, suggestions: suggestions(task, check, changed),
         })), previous: task.inherited, evidence: task.evidence, version: task.version,
@@ -272,7 +298,7 @@ export function createController({ ctx, read, write, blocked }) {
         running: [...record.pool.jobs.keys()], capabilities: record.modalities,
       })
     }
-    if (name === 'persistent_best') return savedOutput(task, args.number)
+    if (name === 'persistent_best') return savedOutput(task, args.number, args.version)
     if (record.busy) throw new Error('已有状态操作在执行。请先等待结果。')
     record.busy = true
     const generation = record.generation
@@ -301,12 +327,22 @@ export function createController({ ctx, read, write, blocked }) {
           ensureCurrent()
         }
         patch(agent, fixed)
+        if (fixed.proactive && fixed.allowDelegation && !fixed.reviewIssue) {
+          const idea = await independent(agent, current(agent), 'explore', null, signal)
+          ensureCurrent()
+          const proposal = idea.review?.review
+          if (proposal && proposal.verdict !== 'insufficient') {
+            patch(agent, { planIdea: [proposal.finding, proposal.action, proposal.test].filter(Boolean).join('；') })
+          } else patch(agent, { ideaIssue: idea.reviewIssue || idea.reason })
+        }
         const planned = current(agent)
         const review = !planned.complex ? '' : planned.allowDelegation ? '结束前需要独立复核。'
           : planned.mandatory ? '必要复核受限，不能自行批准通过。' : '交付前需强化自检，标明未独立复核。'
         const unavailable = planned.checks.filter(c => c.kind === 'open' && ['image', 'video', 'audio'].includes(c.proof) &&
           !record.modalities.includes(c.proof))
         return [describe(planned), delegationStatus(planned), review, visualAdvice(planned), qualityAdvice(planned), planned.delivery,
+          planned.planIdea && '独立构思（候选，尚未验证）：' + planned.planIdea,
+          planned.ideaIssue && '独立构思不可用，按原题自行比较方案：' + planned.ideaIssue,
           unavailable.length && '当前不能感知 ' + [...new Set(unavailable.map(c => c.proof))].join('、') +
             '。分开验证可测行为；无感知能力的质量项标 unable，留下可审阅入口，用 human 交付，不反复转码。',
           ...planned.checks.map(check => check.id + '. ' + check.requirement + ' · ' + check.kind + '/' + check.proof +
@@ -329,16 +365,36 @@ export function createController({ ctx, read, write, blocked }) {
       if (args.keepJobs?.some(id => !record.jobs.has(id))) throw new Error('keepJobs 只能指定本任务仍在运行的作业。')
       task = await reconcile(agent, task, signal)
       ensureCurrent()
-      let evaluation
+      let evaluation, copy, choice
+      const context = { ...task, capabilities: record.modalities }
       try {
-        evaluation = evaluate({ ...task, capabilities: record.modalities }, args)
-        const best = evaluation.patch.best
-        if (best !== task.best && best?.copy && args.copy) {
-          const checked = await checkCopy(ctx.get('fs'), ctx.workingDirectory.get(agent.session), best.copy, signal)
+        evaluation = evaluate(context, args)
+        if (args.copy) {
+          const name = copyPath(args.copy)
+          const checked = await checkCopy(ctx.get('fs'), ctx.workingDirectory.get(agent.session), name, signal)
           ensureCurrent()
           if (checked === 'missing') throw new EvidenceGap('未找到工作区内的另存副本。核对 copy 路径，或省略此项；不要重复测试。')
-          best.copyVerified = checked === 'present'
+          copy = { copy: name, copyVerified: checked === 'present' }
         }
+        const { checks, version, attempts } = evaluation.patch
+        const contrast = attempts.at(-1).contrast
+        const decision = args.decision
+        const judge = task.visual && task.allowDelegation && !task.limited && !task.reviewIssue &&
+          checks.some(c => c.kind === 'open' && c.proof === 'image' && c.version === version && c.evidence) &&
+          !['repair_test', 'blocked', 'exhausted'].includes(decision) &&
+          (contrast || task.proactive || ['review', 'handoff', 'completed', 'quality', 'human'].includes(decision))
+        if (judge) {
+          const observed = { ...context, checks, version }
+          const pair = blindPair(observed)
+          if (pair) {
+            choice = await compareImages(record, observed, pair, signal)
+            ensureCurrent()
+            const resolved = resolveContrast(choice, contrast, checks, task.regression)
+            if (resolved) evaluation = evaluate(context, { ...args, contrast: resolved })
+          }
+        }
+        const best = evaluation.patch.best
+        if (best && best !== task.best && copy) Object.assign(best, copy)
       } catch (err) {
         if (!(err instanceof EvidenceGap)) throw err
         const same = record.gap?.serial === task.serial && record.gap.reason === err.message
@@ -353,29 +409,39 @@ export function createController({ ctx, read, write, blocked }) {
         return next
       }
       const { best, ...progress } = evaluation.patch
+      if (choice) progress.choice = choice
+      const item = capture(task, progress, record.outputs, copy)
       const promotion = {}
+      let useSnapshot
       if (best !== task.best) {
         promotion.best = best
         if (!best) promotion.snapshot = null
         else if (task.artifacts?.length && !(task.snapshot?.version === best.version &&
             task.best && task.lastWrite <= task.best.serial)) {
-          promotion.snapshot = retain(record.outputs, task, best.version)
+          const saved = item || task.history?.find(c => c.version === best.version && c.serial >= task.lastWrite)
+          if (saved?.snapshot) useSnapshot = best.version
+          else promotion.snapshot = retain(record.outputs, task, best.version)
         }
       }
       record.gap = null
+      const archive = item ? { candidate: item } : {}
+      const promote = useSnapshot ? { useSnapshot } : {}
       if (evaluation.review) {
-        patch(agent, progress)
+        write(agent, { patch: progress, ...archive })
         const conclusion = await independent(agent, current(agent), evaluation.review, evaluation.decision, signal)
         ensureCurrent()
         const accepted = conclusion.review?.review.verdict === 'sufficient'
-        patch(agent, accepted || !best ? { ...promotion, ...conclusion } : conclusion)
-      } else patch(agent, { ...progress, ...promotion })
+        if (accepted || !best) write(agent, { patch: { ...promotion, ...conclusion }, ...promote })
+        else patch(agent, conclusion)
+      } else write(agent, { patch: { ...progress, ...promotion }, ...archive, ...promote })
       const result = read(agent).task
       if (result.end) {
         clearTimeout(record.timer)
         for (const id of args.keepJobs || []) record.jobs.delete(id)
       }
       return describe(result) + (result.reason ? '\n依据：' + result.reason : '') +
+        (choice ? '\n同条件盲评（对照 ' + choice.against + '）：' + choice.verdict + ' · ' + choice.reason : '') +
+        (item ? '\n已留候选 ' + item.version + (item.strength ? ' · 保留：' + item.strength : '') : '') +
         (result.best ? '\n已记录最佳版本：' + result.best.version + ' · ' + result.best.basis : '') +
         (result.snapshot || result.best?.copy ? '\n' + savedOutput(result) : '') +
         (!result.end ? iterationAdvice(result, args) : '')
@@ -496,7 +562,10 @@ export function createController({ ctx, read, write, blocked }) {
     const observed = candidate(task)
     if (observed && record.promptedAt !== task.checkedAt) {
       record.promptedAt = task.checkedAt
-      const direction = task.best ? '对照最佳版 ' + task.best.version + '，给出 contrast 及退步或改善的具体依据。' :
+      const prior = task.best || task.history?.at(-1)
+      const strength = prior?.preserve || prior?.strength
+      const direction = prior ? '对照' + (task.best ? '最佳版 ' : '历史候选 ') + prior.version +
+        (strength ? '，注意保留：' + strength : '') + '，给出 contrast 及退步或改善的具体依据。' :
         '先评估首版，不要等到交付才首次验收。'
       const entry = task.evidence.find(e => e.n === observed.receipt)
       const light = entry?.imageRef && !task.limited
@@ -514,12 +583,13 @@ export function createController({ ctx, read, write, blocked }) {
   // same paths to catch shell scripts or outside edits that changed the product.
   ctx.on('tools/execute', async (exec, next) => {
     const result = await next()
-    if (!mutations.has(exec.name) || exec.signal.aborted || exec.host) return result
+    const shell = exec.name === 'pwsh' || exec.name === 'bash'
+    if ((!shell && !mutations.has(exec.name)) || exec.signal.aborted || exec.host) return result
     const agent = children.get(exec.agent?.id)?.parent ?? exec.agent
     const task = current(agent)
-    if (!task || !result.value) return result
+    if (!task || (!shell && !result.value)) return result
     const cwd = ctx.workingDirectory.get(agent.session)
-    const files = productFiles(task, exec, result.value, cwd)
+    const files = shell ? Object.keys(task.fileVersions || {}) : productFiles(task, exec, result.value, cwd)
     if (files.length) {
       const seen = await versions(ctx.get('fs'), cwd, files, exec.signal)
       if (Object.keys(seen).length) sessions.get(agent)?.observations.set(exec.callId, seen)
@@ -534,11 +604,18 @@ export function createController({ ctx, read, write, blocked }) {
     if (!task || exec.signal.aborted) return
     const record = sessions.get(agent)
     const cwd = mutations.has(exec.name) || ['pwsh', 'bash'].includes(exec.name) ? ctx.workingDirectory.get(agent.session) : undefined
-    const entry = receipt(task, exec, result, record.modalities, cwd)
+    const observed = record.observations.get(exec.callId)
+    record.observations.delete(exec.callId)
+    const entry = receipt(task, exec, result, record.modalities, cwd, observed)
     if (child && !entry?.write) return
     if (entry?.write && (entry.ok || entry.scope) && task.artifacts?.length) {
       if (cwd && mutations.has(exec.name)) remember(record.outputs, task, cwd, result.value)
-      else record.outputs.clear()
+      else if (entry.scope === 'product') {
+        for (const name of record.outputs.keys()) {
+          const file = (process.platform === 'win32' ? name.toLowerCase() : name).replaceAll('\\', '/')
+          if (!observed?.[file] || observed[file] !== task.fileVersions?.[file]) record.outputs.delete(name)
+        }
+      }
     }
     if (entry) {
       repeatHint(record, entry, exec)
@@ -551,9 +628,9 @@ export function createController({ ctx, read, write, blocked }) {
         record.timingHint = timing
         record.repeat += timing
       }
-      const observed = record.observations.get(exec.callId)
-      record.observations.delete(exec.callId)
-      write(agent, observed ? { receipt: entry, versions: observed } : { receipt: entry })
+      const updates = observed && Object.fromEntries(Object.entries(observed).filter(([file, v]) =>
+        task.fileVersions?.[file] !== v))
+      write(agent, updates && Object.keys(updates).length ? { receipt: entry, versions: updates } : { receipt: entry })
     }
     if (exec.name.startsWith('persistent_') && exec.name !== 'persistent_status') {
       record.errors = result.isError ? record.errors + 1 : 0

@@ -75,7 +75,7 @@ export async function apply(ctx) {
   ctx.commands.register({
     definitionId: 'dsh-persistent-ssr', name: 'persistent',
     description: '持续执行与验证 · 开启、关闭、查看进展、停止或恢复当前任务',
-    input: { hint: 'on [分钟] | off | status | best [编号] | stop | resume' },
+    input: { hint: 'on [分钟] | off | status | best [编号] | candidate 版本 [编号] | stop | resume' },
     async handler({ agent, rawInput, signal }) {
       const fields = rawInput.trim().split(/\s+/).filter(Boolean)
       const menu = fields[0] === 'menu'
@@ -83,16 +83,18 @@ export async function apply(ctx) {
       const [action = 'status', limit, ...extra] = fields
       const error = text => ({ kind: 'error', text })
       if (action === 'status') return { kind: 'success', text: status(read(agent)) }
-      if (action === 'best' && !extra.length) {
+      const historical = action === 'candidate' && limit && extra.length <= 1
+      if ((action === 'best' && !extra.length) || historical) {
+        const number = historical ? extra[0] : limit
         try {
-          return { kind: 'success', text: savedOutput(read(agent).task, limit === undefined ? undefined : Number(limit)) }
+          return { kind: 'success', text: savedOutput(read(agent).task, number === undefined ? undefined : Number(number), historical ? limit : undefined) }
         } catch (err) {
           return error(err.message)
         }
       }
       if (extra.length || !['on', 'off', 'stop', 'resume'].includes(action) ||
           (limit && (action !== 'on' || !/^\d+$/.test(limit) || +limit < 1 || +limit > 35791))) {
-        return error('用法：/persistent on [每个任务的分钟上限] | off | status | best [编号] | stop | resume')
+        return error('用法：/persistent on [每个任务的分钟上限] | off | status | best [编号] | candidate 版本 [编号] | stop | resume')
       }
       if (pending.has(agent)) return error('当前会话正在切换，请稍后再试。')
       pending.add(agent)

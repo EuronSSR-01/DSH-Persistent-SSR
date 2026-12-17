@@ -6,7 +6,7 @@ const methods = [
     '先做小稿看轮廓、负空间和明暗分组，再定色彩与细节；缩小后主体也要可辨。'],
   ['界面', /界面|网站|网页|页面|前端|落地页|大屏|仪表盘|应用程序|\bui\b|dashboard|website|web ?app/iu,
     '用真实内容试首屏，按阅读顺序调整主次、字重与留白；在目标尺寸看窄屏、弹层和操作状态。'],
-  ['动效', /动画|动效|动态效果|动态的?网页|飘动|运动轨迹|布料模拟|流动效果|animation|motion design/iu,
+  ['动效', /动画|动效|动态效果|动态的?网页|飘动|运动轨迹|布料模拟|拖动|回落|流动效果|animation|motion design/iu,
     '先试关键姿态、预备与收尾；检查缓急、重量、惯性、跟随、镜头连续性和注意力。实测轨迹、帧时间、快速切换及中断恢复。'],
   ['风格', /风格|画风|质感|像素|复古|写实|风格化|style transfer/iu,
     '拆解目标的形状、笔触、材质、用色与禁忌，先试关键局部，删掉冲突的装饰。'],
@@ -14,7 +14,7 @@ const methods = [
     '在相同尺寸并排看授权参考与成品，先对齐主体比例、位置和色块，再看局部差异。参考图不能充当成品证据。'],
   ['数据', /图表|大屏|数据可视化|仪表盘|dashboard|chart/iu,
     '确定最重要的读数和视觉编码，核对比例、刻度、单位与取值；检查标注遮挡和小屏阅读。'],
-  ['游戏与模拟', /游戏|模拟器|布料|物理模拟|gameplay|\bgame\b/iu,
+  ['游戏与模拟', /游戏|模拟器|布料|物理模拟|物理引擎|gameplay|\bgame\b/iu,
     '用可玩片段验证空间可读性、物理可信度、输入反馈和状态变化；普通、极端操作都要看。'],
   ['影视', /短片|视频|影视|运镜|分镜|电影感|\bvideo\b/iu,
     '先用分镜试景别、视线衔接和情绪递进；完整观看时评节奏与声画关系，抽帧只检查局部。'],
@@ -24,7 +24,7 @@ const methods = [
 
 const creating = /画一|绘制|设计|还原|生成|制作|实现|开发|新建|创建|交付|做一|做个|写一个|搭建|美化|重做|重绘|优化.{0,8}(?:视觉|构图|设计|风格|动效|画面)|\b(?:design|build|create|render|redesign)\b/iu
 const narrow = /(?:只|仅)(?:需|要|允许)?(?:修复|修改|调整|修|改|处理)|(?:不要|不得|不许|禁止|不)(?:重新设计|改动?(?:设计|样式|画面|布局|视觉|外观|界面))|do not redesign/iu
-const motion = /动画|动效|动态的?网页|飘动|运动轨迹|布料模拟|运镜|短片|(?:制作|生成|交付|创作).{0,12}视频|\banimation\b|motion design/iu
+const motion = /动画|动效|动态的?网页|飘动|运动轨迹|布料模拟|物理引擎|运镜|短片|(?:制作|生成|交付|创作).{0,12}视频|\banimation\b|motion design/iu
 
 export function visualPlan(request, args, checks) {
   const intent = args.goal + '\n' + request.split('\n最新修正：').at(-1)
@@ -45,6 +45,7 @@ export function visualPlan(request, args, checks) {
   const animated = !limited && !staticOnly && (motion.test(text) || art.some(c => c.proof === 'video'))
   if (!art.length || (animated && creating.test(intent) && !art.some(c => c.proof === 'image'))) {
     checks.push({
+      ...(/默认首屏|稳定首屏|首屏构图/u.test(text) ? { scene: 'stable' } : {}),
       kind: 'open', proof: 'image', requirement: '实际成品符合原题的视觉重点和指定风格',
       test: '查看实际尺寸与缩略图，评价主体、光影、层次和遮挡；改版与最佳画面对照。',
     })
@@ -61,25 +62,42 @@ export function visualPlan(request, args, checks) {
     }
   }
   const direction = args.direction?.trim() || art[0]?.requirement || args.goal
-  return { visual, profiles: limited ? [] : profiles, limited, animated, direction }
+  const freedom = /自由(?:创作|发挥|设计)|自行(?:选择|决定).{0,14}(?:构图|风格|视角)|有权决定|令人记住|视觉冲击|惊艳|电影感|art direction|creative freedom/iu.test(text)
+  const creative = limited ? '限定修改' : profiles.includes('参考还原') ? '忠实还原'
+    : /布料|物理引擎|物理模拟|仿真/u.test(text) && !freedom ? '可信模拟'
+      : freedom ? '开放创作' : '定向设计'
+  return { visual, profiles: limited ? [] : profiles, limited, animated, direction, creative,
+    proactive: creative === '开放创作' && !!args.complex }
+}
+
+function experiment(task) {
+  if (task.creative === '忠实还原') return '先确认参考可读。按同尺寸叠看构图、比例与关键轮廓；只比较还原手法和差异，不另创画风。'
+  if (task.creative === '可信模拟') return '用同一输入对照静止、受力、释放。先核对约束与形变、接触和投影是否同步，再用侧光、材质或时间步的局部对照分清失真原因。'
+  if (task.proactive) return '先实际做两张低成本、方向不同的小样（可用同一场景切换机位与主光，或换主次和叙事视角），不做两套完整工程。保持同一目标和取景尺寸，缩小看焦点、原尺寸看关键细节，选出更符合原题的一条再精修。'
+  return '方向不明时用局部样稿、灰模或关键帧检验取舍，方向成立就深入做一版。'
 }
 
 export function visualAdvice(task, blind = false) {
   if (!task.visual) return ''
   if (task.limited) return '只核查受改动影响的画面，保持原设计。'
   const selected = methods.filter(([name]) => task.profiles?.includes(name))
+  const priority = task.creative === '忠实还原' ? ['参考还原', '2D'] :
+    task.creative === '可信模拟' ? ['游戏与模拟', '动效'] : []
+  selected.sort(([a], [b]) => Number(priority.includes(b)) - Number(priority.includes(a)))
   const focus = selected.map(([name, , method]) => name + '：' + method)
+  const judgment = '先看是否准确完成原题，再看专业质量，最后看有无鲜明表达。指出应保留的优势、最妨碍目标的一处及修正后如何验证，不用总分抵消硬伤。'
   if (blind) return [
+    judgment,
     '独立盲审：先看实际画面再看报告。第一眼记住什么？遮住文案主体是否成立？按构图、光色、造型材质、信息交互、情绪完成度，找出最影响用途的一处。',
     '优先修整体；说明观察、原因、可以删掉的干扰和同条件验证。若方向本身不成立，给出不同构思；无实质缺口不按个人偏好返工。',
     ...focus.slice(0, 2),
   ].join('\n')
   return [
     '创作意图：' + task.direction + '。确定主角、情绪、阅读顺序、记忆点和一项明确不做的干扰，尊重用户给定风格。',
-    '方向不明时先用小稿、灰模或关键帧比较两种构想。改变构图、主光或叙事关系，不只换色。参考限定时先对齐原作，不擅换风格。方向成立就深入做一版。',
+    judgment, experiment(task),
     '在可用材料中找可借鉴的表现手法。做一次减法对照，看去掉次要高光、装饰或运动后主体是否更鲜明。大改前保留可恢复副本，完整工程或二进制另存到授权路径。',
     ...focus,
-    task.animated && '从冷启动记录渲染器 renderer 及连续帧相对启动时刻 frameTimesMs=[…]，检查初始化是否吞掉开场；另测稳定段、转场和中断。软件渲染先排查环境，不代替硬件性能结论。',
+    task.animated && '从冷启动记录渲染器 renderer 及连续帧相对启动时刻 frameTimesMs=[…]，检查初始化是否吞掉开场；另测稳定段 steadyFrameTimesMs、转场和中断，记录 canvas=[宽,高]、css=[显示宽,高] 和 dpr。软件渲染不代替硬件性能结论。',
   ].filter(Boolean).join('\n')
 }
 
@@ -97,6 +115,7 @@ export function qualityAdvice(task) {
 export function iterationAdvice(task, args) {
   if (!task.visual || task.limited) return ''
   if (args.decision === 'reroute' || task.stagnant >= 2) {
+    if (['忠实还原', '可信模拟'].includes(task.creative)) return experiment(task)
     return '如果多轮微调无收益，换构图、光线组织或叙事视角做小样，而非继续堆特效。'
   }
   if (args.decision === 'fix' || args.contrast?.verdict === 'mixed') {
@@ -129,10 +148,11 @@ export function candidateAdvice(task, entry) {
   if (!task.visual || task.limited) return ''
   const size = entry?.dimensions ? '当前观察尺寸 ' + entry.dimensions + '，注意与交付尺寸的差异。' : ''
   const methods = task.profiles || []
-  const test = methods.includes('参考还原') ? '按相同尺寸对照参考与实作，先看比例和位置再看色差。'
+  const test = task.creative === '可信模拟' ? experiment(task) : methods.includes('参考还原') ? '按相同尺寸对照参考与实作，先看比例和位置再看色差。'
     : methods.includes('3D') ? '若主体不清，固定模型只试机位或曝光，比较轮廓和遮挡。'
       : methods.includes('动效') ? '检查起止与转折时刻、速度和帧间跳变，不凭静帧判断节奏。'
         : '看缩小后第一眼的焦点及原尺寸细节，优先删减干扰。'
-  return size + '先看第一眼与整体构图，再看光色、造型材质、信息交互和情绪。' + test +
+  const state = entry?.scene ? '核对画面状态 ' + entry.scene + ' 和目标视口。' : '确认这是成品的目标状态与视口，记录实际所见；文件名不能证明画面内容。'
+  return size + state + '先看第一眼与整体构图，再看光色、造型材质、信息交互和情绪。' + test +
     '缩略图或模糊灰度图定位视觉竞争，局部放大复查。尝试删减干扰，同条件择优；没有实质收益就收尾。'
 }

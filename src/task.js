@@ -1,4 +1,5 @@
 import { LABELS, SUCCESS } from './session.js'
+import { conflict, expectedScene } from './scenes.js'
 import { outputs, copyPath } from './candidates.js'
 import { nextVersion } from './continuation.js'
 import { deliveryMethod, visualPlan } from './visual.js'
@@ -53,7 +54,7 @@ export function plan(task, args, projectRule = '', capabilities = []) {
     if (item.reuse !== undefined) {
       if (!prior || prior.status !== 'pass' || prior.requirement !== requirement ||
           prior.test !== test || prior.kind !== kind || prior.proof !== proof ||
-          prior.comparison !== comparison || prior.target !== target || prior.marker !== marker ||
+          prior.comparison !== comparison || prior.target !== target || prior.marker !== marker || prior.scene !== item.scene ||
           !!prior.delivery !== delivery || JSON.stringify(prior.paths || []) !== JSON.stringify(item.paths || [])) {
         throw new Error('只能复用用户修正前已通过、标准和验证方法均未改变的条目。')
       }
@@ -61,6 +62,7 @@ export function plan(task, args, projectRule = '', capabilities = []) {
     }
     return {
       id: index + 1, requirement, test, kind, proof, status: 'pending',
+      ...(item.scene && proof === 'image' ? { scene: item.scene } : {}),
       ...(item.paths?.length ? { paths: item.paths } : {}),
       ...(delivery ? { delivery: true } : {}),
       ...(marker ? { marker } : {}), ...(comparison ? { comparison, target } : {}),
@@ -148,7 +150,7 @@ export function candidate(task) {
   for (const entry of task.evidence) {
     if (!entry.ok || entry.write || entry.n <= task.lastWrite) continue
     const check = task.checks.find(c => task.visual
-      ? c.kind === 'open' && entry.media.includes(c.proof)
+      ? c.kind === 'open' && supports(entry, c)
       : entry.matches?.includes(c.id))
     if (check) return { id: check.id, receipt: entry.n }
   }
@@ -163,7 +165,9 @@ export function suggestions(task, check, changed) {
 function needEvidence(task, check, changed, why) {
   const options = suggestions(task, check, changed)
   const next = options.length ? '核对后填写对应 receipt：' + options.join('、')
-    : '请在当前版本执行：' + check.test + (check.marker ? '，结果需含 ' + check.marker + ' 及实测值' : '') +
+    : (check.proof === 'image' && expectedScene(check) === 'stable'
+      ? '当前版本需要开场结束后的默认画面。先读取与本版对应的稳定首屏，若没有再补截，不要重跑全套测试。' : '') +
+      '请在当前版本执行：' + check.test + (check.marker ? '，结果需含 ' + check.marker + ' 及实测值' : '') +
       (check.kind === 'open' ? '。若无法感知，标记 unable。' : '')
   throw new EvidenceGap('标准 ' + check.id + '：' + why + '。' + next)
 }
@@ -179,7 +183,8 @@ function measure(check, observed) {
 function assessItem(task, check, item, version, changed) {
   const finding = requireText(item.finding, '结论和依据')
   const measured = check.comparison && (item.status === 'pass' || Number.isFinite(item.observed))
-  const needsProof = measured || (item.status === 'pass' && check.proof !== 'reason')
+  const needsProof = measured || (item.status === 'pass' && check.proof !== 'reason') ||
+    (check.proof === 'image' && item.status === 'fail' && item.receipt != null)
   let evidence = item.receipt != null ? task.evidence.find(e => e.n === item.receipt) : null
   if (item.receipt != null && !evidence) needEvidence(task, check, changed, '无此工具记录 #' + item.receipt)
   if (needsProof) {
@@ -193,6 +198,8 @@ function assessItem(task, check, item, version, changed) {
       needEvidence(task, check, changed, (item.receipt ? '#' + item.receipt + ' ' : '') + why +
         '，' + (measured ? '量化进度' : '') + '需要当前候选版本的真实验证')
     }
+    const mismatch = conflict(evidence, check)
+    if (mismatch) needEvidence(task, check, changed, '#' + evidence.n + ' ' + mismatch)
     if (!supports(evidence, check)) {
       const why = check.proof === 'tool'
         ? '#' + evidence.n + ' 的实际输出没有本项结果。需含「' + (check.marker || check.test) + '」及实测值，不能仅列文件或复述结论'
@@ -220,7 +227,7 @@ function assess(task, args, problems) {
   const checks = task.checks.map(check => {
     const item = submitted.get(check.id)
     const saved = task.draft?.version === args.version && task.draft.checks.find(c => c.id === check.id)
-    if (!item && !carry.has(check.id) && saved) {
+    if (!item && saved) {
       draft.push(saved)
       return saved
     }
@@ -250,7 +257,8 @@ function assess(task, args, problems) {
       if (c.status === 'pending' && !submitted.has(c.id) && !carry.has(c.id)) problems.push('标准 ' + c.id + ' 仍待验证：' + c.test)
     }
     const error = new EvidenceGap(problems.join('\n') + (draft.length ? '\n同一候选已暂存 ' + draft.map(c => c.id).join('、') + '，只补缺口。' : ''))
-    error.draft = { version: args.version, checks: draft }
+    const { version, challenge, selfReview, contrast, learning, preserve } = args
+    error.draft = { version, checks: draft, challenge, selfReview, contrast, learning, preserve }
     throw error
   }
   return checks
@@ -260,8 +268,9 @@ function compare(task, checks, args) {
   const best = task.best
   if (task.regression?.uncertain) {
     const fresh = checks.some(c => c.kind === 'open' && c.evidence?.n > task.regression.at)
-    const reviewed = task.review?.decision === 'inspect' && task.review.serial >= task.regression.at &&
-      task.review.review.verdict === 'sufficient'
+    const reviewed = (task.review?.decision === 'inspect' && task.review.serial >= task.regression.at &&
+      task.review.review.verdict === 'sufficient') || (task.choice?.version === args.version &&
+      ['better', 'equal'].includes(task.choice.verdict) && task.choice.at >= task.regression.at)
     if (!['better', 'equal'].includes(args.contrast?.verdict) || (!fresh && !reviewed)) {
       return { issue: '上次尚不能择优。先用新观察或独立复核消除疑点，再提交 contrast 和具体依据。' }
     }
@@ -275,7 +284,14 @@ function compare(task, checks, args) {
     return { issue: '候选退步：' + args.contrast.reason + '。保留' + (best?.version || '原版') + '，以它为基础修复后复验。' }
   }
   const verified = checks.some(c => c.status === 'pass' || Number.isFinite(c.gap))
-  if (!best) return { improved: verified }
+  if (!best) {
+    const previous = task.history?.findLast(c => c.version !== args.version)
+    if (previous && !args.contrast && checks.some(c => c.kind === 'open' && c.proof === 'image' &&
+        c.status === 'pass' && previous.checks.some(p => p.id === c.id))) {
+      return { issue: '前一候选 ' + previous.version + ' 未被批准，但有可比较的实作。请用 contrast 说明取舍，保留有价值的部分。' }
+    }
+    return { improved: verified }
+  }
   const changed = best.version !== args.version || task.lastWrite > (best.serial ?? task.checkedAt)
   let improved = false
   let compareQuality = false
@@ -336,9 +352,13 @@ export function evaluate(task, args) {
   const proposed = endings.has(args.decision)
   const updated = task.lastWrite > task.checkedAt && last?.version === task.version
   const version = task.draft?.version || (updated ? nextVersion(task) : task.version || 'v1')
+  if (args.version && task.history?.some(c => c.version === args.version && task.lastWrite > c.serial)) {
+    throw new EvidenceGap('该版本已有历史候选。请改用新版本名或省略 version，避免覆盖原记录。')
+  }
+  const saved = task.draft?.version === (args.version || version) ? task.draft : null
   args = {
     version, route: last?.route || task.goal, hypothesis: last?.hypothesis || '',
-    action: task.next || '核对当前成果', challenge: '', checks: [], ...args,
+    action: task.next || '核对当前成果', challenge: '', ...saved, checks: [], ...args,
   }
   for (const key of ['version', 'route', 'result']) requireText(args[key], key)
   const problems = []
@@ -375,6 +395,8 @@ export function evaluate(task, args) {
   const attempt = {
     version: args.version, route: args.route, hypothesis: args.hypothesis, action: args.action,
     result: args.result, challenge: args.challenge, decision: args.decision, learning, tested,
+    ...(args.preserve?.trim() && { preserve: args.preserve.trim() }),
+    ...(args.contrast && { contrast: args.contrast }),
     ...(args.decision !== requested ? { requested } : {}),
     from: task.checkedAt + 1, to: task.serial,
   }
@@ -382,9 +404,9 @@ export function evaluate(task, args) {
   const copy = args.copy ? copyPath(args.copy) : null
   let best = task.best
   const sameProduct = best?.version === args.version && task.lastWrite <= best.serial
-  if (improved) {
+  if (improved && !checks.some(c => c.kind === 'open' && c.proof === 'image' && c.status === 'fail')) {
     const location = copy || (sameProduct && best.copy)
-    best = { version: args.version, checks, basis: args.contrast?.reason || args.result,
+    best = { version: args.version, checks, ...(attempt.preserve && { preserve: attempt.preserve }), basis: args.contrast?.reason || args.result,
       serial: task.serial, ...(location ? { copy: location } : {}) }
   } else if (copy && !comparison.issue && sameProduct) {
     best = { ...best, copy }
@@ -441,10 +463,7 @@ export function evaluate(task, args) {
   if (task.delivery && proposed && checks.some(c => c.delivery && c.status !== 'pass')) {
     patch.next += ' 交付前：' + task.delivery
   }
-  if (task.visual && task.allowDelegation && task.best && args.contrast?.verdict === 'uncertain' &&
-      !unresolved && !task.regression?.uncertain) {
-    return { patch: { ...patch, phase: 'review' }, review: 'inspect' }
-  }
+  if (comparison.issue && patch.regression) patch.phase = 'compare'
   if (missing && (comparison.issue || unresolved)) return { patch }
   if (args.decision === 'handoff' || (missing && checks.some(c => c.delivery && c.status !== 'pass') &&
       checks.every(c => c.delivery || c.status === 'pass' || (c.kind === 'open' && c.status === 'unable')))) {

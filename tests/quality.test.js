@@ -1,8 +1,9 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { receipt, startTask, plan } from '../src/task.js'
-import { blindPair, claimFiles } from '../src/delegation.js'
+import { blindPair, claimFiles, preference } from '../src/delegation.js'
 import { lightMap, timingAdvice, timingReport } from '../src/diagnostics.js'
+import { imageDetails, comparable, conflict } from '../src/scenes.js'
 import { qualityAdvice, iterationAdvice } from '../src/visual.js'
 
 const check = { kind: 'hard', proof: 'tool', test: '取值', marker: 'chartHover', requirement: '趋势图悬停读数' }
@@ -69,4 +70,57 @@ test('不同尺寸或重复素材不盲配；体验和反方复核使用独立�
     assert.equal(claimFiles('.', [job])[0].context, 'fresh')
     assert.throws(() => claimFiles('.', [{ ...job, files: ['scene.js'] }]), /不能写入/)
   }
+})
+
+test('原始附件在没有额外图片元数据时仍可比较；不混用开场、拖动、静止和不同视口', () => {
+  const ref = { attachmentId: 'image-01', width: 1920, height: 1080 }
+  const entry = receipt({ ...task, visual: true }, { name: 'read_image', callId: 'a',
+    arguments: { file_path: '过程文件/最终_1920_开场_02.png' } }, { content: [{ type: 'image', attachment: ref }] }, ['image'])
+  assert.equal(entry.imageRef, ref)
+  assert.equal(entry.scene, 'intro')
+  const c = { proof: 'image', requirement: '首屏清楚展示读数和告警', test: '核对层次' }
+  assert.match(conflict(entry, c), /画面状态/)
+  const steady = imageDetails('初始-1920x1080.png', ref)
+  assert.ok(!comparable(entry, steady))
+  assert.ok(!comparable(steady, imageDetails('初始-1366x768.png', ref)))
+  assert.equal(imageDetails('复验-拖动保持-1440x900.png').scene, 'drag')
+  assert.equal(conflict(imageDetails('未命名.png'), c), '')
+  assert.equal(conflict(entry, { ...c, scene: 'intro' }), '')
+})
+
+test('盲评按随机归属还原结论，普通 sufficient 不能代替 A/B 择优', () => {
+  const pair = { currentLabel: 'B', against: 'v1', id: 1 }
+  const decide = vote => preference(pair, { preference: vote, finding: '主角轮廓更清楚' }, 'v2')
+  assert.equal(decide('A').verdict, 'worse')
+  assert.equal(decide('B').verdict, 'better')
+  for (const vote of ['mixed', 'equal', 'uncertain']) assert.equal(decide(vote).verdict, vote)
+  assert.throws(() => decide('sufficient'), /有效/)
+})
+
+test('冷启动、稳定段 P95、实际渲染与显示分辨率分开解释，未知渲染器不能认证硬件性能', () => {
+  const text = 'steadyFrameTimesMs=[20,37,53,93,109] canvas=[960,540] css=[1920,1080] dpr=1'
+  const timing = timingReport(text)
+  assert.deepEqual(timing.pixelScale, [0.5, 0.5])
+  assert.equal(timing.steadyP95, 40)
+  assert.equal(timing.firstFrameMs, undefined)
+  assert.match(timingAdvice(timing), /降采样/)
+  const entry = receipt({ ...task, checks: [{ ...check, id: 1, requirement: '真机性能' }] },
+    { name: 'pwsh', callId: 'timing' }, { content: [{ type: 'text', text: 'chartHover: 16ms' }] }, [])
+  assert.deepEqual(entry.matches, [])
+})
+
+test('有实测版本时分开报告写入、构建与产品变更；混合命令及改动文件优先保守失效', () => {
+  const current = { ...task, artifacts: ['index.html'], fileVersions: { 'index.html': 'v1' },
+    checks: [...task.checks, { ...check, id: 2, delivery: true, marker: 'deliveryEntry' }] }
+  const run = (command, version = 'v1') => receipt(current, { name: 'pwsh', callId: 'a', arguments: { command } },
+    { content: [{ type: 'text', text: 'deliveryEntry: opened' }], value: { exitCode: 0 } }, [], process.cwd(), { 'index.html': version })
+  const report = "Set-Content -Encoding utf8 '过程文件/report.json' '{}'"
+  assert.equal(run(report).scope, 'record')
+  assert.equal(run(report + "; Set-Content 'index.html' 'new'").scope, 'product')
+  assert.equal(run(report, 'v2').scope, 'product')
+  assert.equal(run("node 'src/change.js'").scope, 'product')
+  const build = run('npm run build')
+  assert.deepEqual(build.affected, [2])
+  assert.equal(build.matches, undefined)
+  assert.deepEqual(run('npm run build; node src/change.js').affected, [1, 2])
 })

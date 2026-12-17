@@ -67,20 +67,38 @@ export function lightMap(rgba, width, height) {
     '。与预期焦点对照，放大疑点；明暗比例不是审美评分。'
 }
 
+function frameSeries(match) {
+  if (!match) return
+  const times = match[1].split(',').map(Number)
+  const gaps = times.slice(1).map((v, i) => v - times[i])
+  if (gaps.length && gaps.every(ms => Number.isFinite(ms) && ms >= 0)) {
+    return { first: times[0], frames: times.length, gaps }
+  }
+}
+
 export function timingReport(text) {
   const software = /swiftshader|llvmpipe|软件渲染|软件\s*webgl/iu.test(text)
   const hardware = /(?:renderer|渲染器|webgl).{0,100}(?:nvidia|radeon|intel(?:\(R\))? (?:arc|uhd|iris)|apple m\d)/iu.test(text)
-  const samples = /["']?frameTimesMs["']?\s*[:=]\s*\[([\d.,\s]+)\]/iu.exec(text)
+  const cold = frameSeries(/\bframeTimesMs["']?\s*[:=]\s*\[([\d.,\s]+)\]/iu.exec(text))
+  const steady = frameSeries(/\bsteadyFrameTimesMs["']?\s*[:=]\s*\[([\d.,\s]+)\]/iu.exec(text))
   const data = {}
   if (software || hardware) data.renderer = software ? 'software' : 'hardware'
-  if (samples) {
-    const times = samples[1].split(',').map(Number)
-    const gaps = times.slice(1).map((v, i) => v - times[i])
-    if (gaps.length && gaps.every(ms => Number.isFinite(ms) && ms >= 0)) {
-      data.firstFrameMs = Math.round(times[0])
-      data.maxGapMs = Math.round(gaps.reduce((a, b) => Math.max(a, b)))
-      data.frames = times.length
-    }
+  if (cold) {
+    data.firstFrameMs = Math.round(cold.first)
+    data.maxGapMs = Math.round(cold.gaps.reduce((a, b) => Math.max(a, b)))
+    data.frames = cold.frames
+  }
+  if (steady) {
+    const gaps = steady.gaps.sort((a, b) => a - b)
+    data.steadyP95 = Math.round(gaps[Math.ceil(gaps.length * 0.95) - 1])
+    data.steadyFrames = steady.frames
+  }
+  const canvas = /\bcanvas["']?\s*[:=]\s*\[\s*(\d+)\s*,\s*(\d+)\s*\]/iu.exec(text)
+  const css = /\bcss["']?\s*[:=]\s*\[\s*([\d.]+)\s*,\s*([\d.]+)\s*\]/iu.exec(text)
+  const dpr = /\bdpr["']?\s*[:=]\s*([\d.]+)/iu.exec(text)
+  if (canvas && css && [canvas[1], canvas[2], css[1], css[2]].every(n => Number(n) > 0)) {
+    data.pixelScale = [1, 2].map(i => +(canvas[i] / css[i]).toFixed(2))
+    if (Number(dpr?.[1]) > 0) data.dpr = Number(dpr[1])
   }
   return Object.keys(data).length ? data : null
 }
@@ -88,7 +106,10 @@ export function timingReport(text) {
 export function timingAdvice(data) {
   if (!data) return ''
   return [
-    data.renderer === 'software' && '本次使用软件渲染，帧率不代表真实硬件。先查环境，不据此削减画质。',
+    data.renderer === 'software' && '本次使用软件渲染，帧率不代表真实硬件。授权环境可用时优先复测硬件，勿据此削减画质。',
+    data.steadyFrames && ('稳定段 ' + data.steadyFrames + ' 帧，帧间隔 P95 ' + data.steadyP95 + 'ms。'),
+    data.pixelScale && ('画布/显示尺寸 ' + data.pixelScale.join('×') + (data.dpr ? '，设备像素比 ' + data.dpr : '') + '。'),
+    data.pixelScale?.some(scale => scale < (data.dpr || 1)) && '可能降采样，原尺寸对照边缘和文字清晰度，再取舍性能。',
     data.frames && ('采样 ' + data.frames + ' 帧，首帧 ' + data.firstFrameMs + 'ms，最大帧间隔 ' + data.maxGapMs + 'ms。'),
     data.maxGapMs > 120 && '检查停顿前后进度、镜头与交互；若加载吞掉开场，先预热再起表，冷启动复验。',
   ].filter(Boolean).join('')

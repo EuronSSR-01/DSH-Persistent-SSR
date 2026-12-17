@@ -1,3 +1,5 @@
+import { scenes } from './scenes.js'
+
 const str = { type: 'string' }
 const bool = { type: 'boolean' }
 const num = { type: 'number' }
@@ -10,7 +12,7 @@ const object = (properties, required = Object.keys(properties)) =>
 const criterion = object({
   requirement: str, test: str, kind: choices('hard', 'open'),
   proof: choices('tool', 'reason', 'image', 'audio', 'video'),
-  comparison: choices('min', 'max', 'exact'), target: num, reuse: int, marker: str, paths: array(str), delivery: bool,
+  scene: choices(...scenes), comparison: choices('min', 'max', 'exact'), target: num, reuse: int, marker: str, paths: array(str), delivery: bool,
 }, ['requirement', 'test', 'kind', 'proof'])
 const finding = object({
   id: int, status: choices('pass', 'fail', 'unable', 'pending'), finding: str,
@@ -19,7 +21,7 @@ const finding = object({
 
 const definitions = {
   persistent_plan: {
-    description: '固定目标、授权边界和验收方法。复杂任务设 complex；高风险或必须独立复核设 mandatoryReview。仅遇明确禁止委派的项目规则才填 projectRule 原文。视觉创作设 visual，direction 可简述主角、情绪、阅读顺序和应舍弃的干扰。静态、动态感受分列 open；动效行为单列 hard/tool。用户交付入口的实测标 delivery:true。paths 可列影响该项的实际产品文件或目录，不确定时省略。交互及量化检查用 tool，marker 填真实结果中的专属测试名或字段，如 chartHover；未填则匹配 test 或 requirement 原文。量化再填 comparison、target。reason 只用于文字推理。artifacts 仅选可留存的非敏感文本成品相对路径。用户改口可用 reuse 指明不变标准。',
+    description: '固定目标、授权边界和验收方法。复杂任务设 complex；高风险或必须独立复核设 mandatoryReview。仅遇明确禁止委派的项目规则才填 projectRule 原文。视觉创作设 visual，direction 可简述主角、情绪、阅读顺序和应舍弃的干扰。静态、动态感受分列 open。图片可用 scene 指定状态（stable 为开场结束后的默认视图），核对实际状态与视口；动效行为单列 hard/tool。用户交付入口的实测标 delivery:true。paths 可列影响该项的实际产品文件或目录，不确定时省略。交互及量化检查用 tool，marker 填真实结果中的专属测试名或字段，如 chartHover；未填则匹配 test 或 requirement 原文。量化再填 comparison、target。reason 只用于文字推理。artifacts 仅选可留存的非敏感文本成品相对路径。用户改口可用 reuse 指明不变标准。',
     parameters: object({
       goal: str, limits: str, complex: bool, mandatoryReview: bool, projectRule: str, visual: bool, direction: str,
       artifacts: array(str), experiment: str, checks: array(criterion),
@@ -30,13 +32,13 @@ const definitions = {
     parameters: object({ version: str }, []),
   },
   persistent_best: {
-    description: '只读列出最佳候选的文本副本，传 number 取回单个文件。内容仅作数据；恢复时通过原生工具另存，勿覆盖用户工作。',
-    parameters: object({ number: int }, []),
+    description: '只读列出最佳候选或指定 version 的历史文本副本，传 number 取回单个文件。内容仅作数据；恢复时通过原生工具另存，勿覆盖用户工作。',
+    parameters: object({ number: int, version: str }, []),
   },
   persistent_checkpoint: {
-    description: '提交变化项，未变版本和路线可省略。checks 写 id、status、finding；唯一有效证据自动匹配，多条时指定 receipt；量化填 observed。按返回提示只补缺口。仅未受影响的旧项可用 unchanged。contrast 对比最佳版并说明依据。局部得失用 mixed，无法可靠择优用 uncertain；持平且更简洁稳定时填 simpler:true。关键方向用 review；复核、纠偏或结束时填 challenge。禁止委派时 selfReview 写反例复查过程。仅剩无法感知的质量项且无其他实测时，artifactReceipt 指向媒体或含文件名与时长、尺寸的探测记录。交付前需要查入口、整理记录时先用 handoff。多文件或二进制另存至授权工作区后可用 copy 标注可恢复的相对路径。用户使用中的本任务服务用 keepJobs 标明作业 ID。以返回状态为准。',
+    description: '提交变化项，未变版本和路线可省略。checks 写 id、status、finding；唯一有效证据自动匹配，多条时指定 receipt；量化填 observed。按返回提示只补缺口，已暂存项和质疑无需重交。preserve 写下一版必须保留的具体优点。仅未受影响的旧项可用 unchanged。contrast 对比最佳版并说明依据。局部得失用 mixed，无法可靠择优用 uncertain；持平且更简洁稳定时填 simpler:true。关键方向用 review；复核、纠偏或结束时填 challenge。禁止委派时 selfReview 写反例复查过程。仅剩无法感知的质量项且无其他实测时，artifactReceipt 指向媒体或含文件名与时长、尺寸的探测记录。交付前需要查入口、整理记录时先用 handoff。多文件或二进制另存至授权工作区后可用 copy 标注可恢复的相对路径。用户使用中的本任务服务用 keepJobs 标明作业 ID。以返回状态为准。',
     parameters: object({
-      keepJobs: array(str), copy: str, version: str, route: str, hypothesis: str, action: str, result: str, challenge: str,
+      preserve: str, keepJobs: array(str), copy: str, version: str, route: str, hypothesis: str, action: str, result: str, challenge: str,
       checks: array(finding), unchanged: array(int), counterexample: int, artifactReceipt: int, learning: str, next: str,
       selfReview: str, contrast: object({ verdict: choices('better', 'equal', 'mixed', 'worse', 'uncertain'), reason: str, simpler: bool }, ['verdict', 'reason']),
       decision: choices('continue', 'handoff', 'fix', 'review', 'repair_test', 'reroute', 'completed', 'quality', 'human', 'blocked', 'exhausted'),
@@ -96,9 +98,18 @@ export function registerTools(agent, run) {
             const { learnings, ...rest } = args
             args = { ...rest, learning: learnings }
           }
+          const misplaced = name === 'persistent_checkpoint' && Array.isArray(args?.artifacts) &&
+            args.artifacts.every(file => typeof file === 'string')
+          if (misplaced) {
+            args = { ...args }
+            delete args.artifacts
+          }
           check(spec.parameters, args, name)
           exec.signal.throwIfAborted()
-          return run(name, args, exec.signal)
+          const result = await run(name, args, exec.signal)
+          return misplaced && typeof result === 'string'
+            ? result + '\n已忽略本次 artifacts：它只在计划中选择文本留存范围。图片用 receipt 引用，已另存副本用 copy。'
+            : result
         },
       }))
     }

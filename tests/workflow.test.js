@@ -533,7 +533,9 @@ test('首稿允许单独整理记录，不允许混入产品变更；交付阶�
 })
 
 test('同尺寸的两张不同候选照片盲评，不能用含糊结论覆盖最佳版', async t => {
-  const w = workflow(t, '比较两版画面', [enough])
+  const w = workflow(t, '比较两版画面', [
+    { preference: 'equal', finding: '两版亮部细节完整，暗部均可辨认', action: '', test: '' },
+  ])
   w.ctx.llm.resolveModelInfo = async () => ({ inputModalities: ['text', 'image'], reasoning: { efforts: [{ id: 'max' }] } })
   await w.run('plan', { ...plan, visual: true, checks: [{ ...check, proof: 'image', kind: 'open' }] })
   const observe = (n, name) => w.evidence(n, { dimensions: '1920×1080', imageRef: { attachmentId: 'photo-' + n, name } })
@@ -547,11 +549,133 @@ test('同尺寸的两张不同候选照片盲评，不能用含糊结论覆盖�
   const prompt = w.calls[0].prompt
   assert.deepEqual(prompt.filter(b => b.type === 'image').map(b => b.attachment.attachmentId).sort(), ['photo-2', 'photo-4'])
   assert.doesNotMatch(JSON.stringify(prompt), /主创最喜欢|过曝|best.png|candidate.png/)
-  assert.match(w.state().task.review.review.finding, /为当前版/)
+  assert.match(w.state().task.choice.reason, /为当前版/)
+  assert.equal(w.state().task.choice.verdict, 'equal')
   await w.run('checkpoint', done)
   assert.equal(w.state().task.end, '')
   assert.equal(w.state().task.best.version, 'v1')
   await w.run('checkpoint', { ...done, contrast: { verdict: 'better', reason: '暗部可见，亮部仍有层次' } })
-  assert.equal(w.state().task.best.version, 'v2')
+  assert.equal(w.calls.length, 1)
+  assert.equal(w.state().task.best.version, 'v1')
   assert.equal(w.state().task.end, 'completed')
+})
+
+test('已暂存的验证和质疑随本版补交；不能用错状态、窄屏或参考素材证明默认首屏', async t => {
+  const w = workflow(t, '只核对画面，禁止委派')
+  await w.run('plan', { ...plan, checks: [check, { requirement: '首屏完整，包含告警',
+    test: '在 1920×1080 检查默认界面', proof: 'image', kind: 'open' }] })
+  w.evidence(1, { scene: 'stable', viewport: '1920×1080' })
+  w.evidence(2, { scene: 'intro' })
+  w.evidence(3, { scene: 'reduced' })
+  w.evidence(4, { scene: 'stable', viewport: '1366×768' })
+  w.evidence(5, { scene: 'reference' })
+  for (const n of [2, 3, 4, 5]) {
+    const response = await w.run('checkpoint', { ...done, artifacts: ['stale.png'], checks: [pass(1, 1), pass(2, n)] })
+    assert.match(response, /画面状态不符|视口不符|参考图不能代替/)
+    assert.match(response, /#1 preview.png/)
+    assert.match(response, /已忽略本次 artifacts/)
+    assert.deepEqual(w.state().task.artifacts, [])
+  }
+  await w.run('checkpoint', { decision: 'completed', result: '补齐首屏', unchanged: [1], checks: [pass(2, 1)] })
+  assert.equal(w.state().task.end, 'completed')
+  assert.equal(w.state().task.attempts[0].challenge, done.challenge)
+})
+
+test('允许时在开放创作前独立构思；还原、模拟和禁止委派不自动派出构思', async t => {
+  const brief = '自由创作一张有电影感的 3D 展厅海报'
+  const w = workflow(t, brief, [{ verdict: 'experiment', finding: '逆光突出主角', action: '灰模改变视角', test: '缩小看剪影' }])
+  const answer = await w.run('plan', { ...plan, visual: true, complex: true })
+  assert.match(answer, /两张低成本.*\n[\s\S]*逆光突出主角/)
+  assert.equal(w.state().task.review, null)
+  assert.equal(w.state().task.counts.explored, 1)
+  assert.equal(w.calls.length, 1)
+  assert.equal(w.calls[0].provider, 'spawn')
+  assert.match(w.calls[0].prompt[0].text, /尚无成品/)
+  for (const [request, creative] of [
+    ['按参考图还原电影感海报', '忠实还原'], ['制作一个布料物理模拟页面', '可信模拟'],
+    [brief + '，禁止委派', '开放创作'], ['只修复已有电影感海报，不改画面', '限定修改'],
+  ]) {
+    const solo = workflow(t, request)
+    await solo.run('plan', { ...plan, visual: true, complex: true })
+    assert.equal(solo.state().task.creative, creative)
+    assert.equal(solo.calls.length, 0)
+  }
+})
+
+function visualHost(t, responses) {
+  const w = workflow(t, '比较展品画面', responses)
+  w.ctx.llm.resolveModelInfo = async () => ({ inputModalities: ['text', 'image'], reasoning: { efforts: [{ id: 'max' }] } })
+  w.photo = (n, name) => w.evidence(n, { scene: 'stable', dimensions: '1920×1080', imageRef: { attachmentId: name, name } })
+  return w
+}
+const visualPlan = { ...plan, visual: true, artifacts: ['index.html'], checks: [{ ...check, proof: 'image', kind: 'open' }] }
+
+test('首稿有反例仍可找回；与未批准实作比较，盲评不替代停止复核', async t => {
+  const w = visualHost(t, [
+    { verdict: 'experiment', finding: '反光太强', action: '移动主光', test: '查看边缘' },
+    { preference: 'equal', finding: '两张主体大小相当', action: '', test: '' }, enough,
+  ])
+  await w.run('plan', { ...visualPlan, complex: true })
+  w.edit('首稿实际文本')
+  w.photo(2, 'raw')
+  await w.run('checkpoint', { decision: 'fix', result: '有缺陷', preserve: '低机位轮廓',
+    checks: [{ ...pass(1, 2, '反光太强'), status: 'fail' }] })
+  assert.equal(w.state().task.best, null)
+  assert.equal(await w.run('best', { version: 'v1', number: 1 }), '首稿实际文本')
+  assert.match(await w.run('status'), /低机位轮廓/)
+  assert.doesNotMatch(await w.run('status'), /首稿实际文本/)
+  w.edit('第二稿实际文本')
+  w.photo(4, 'improved')
+  await w.run('checkpoint', { ...done, checks: [pass(1, 4, '高光清晰，主体边缘完整')] })
+  assert.equal(w.state().task.choice.against, 'v1')
+  assert.equal(w.state().task.end, 'completed')
+  assert.equal(w.calls.length, 3)
+  assert.match(w.calls[2].prompt[0].text, /独立判断是否可以停止/)
+  assert.equal(savedOutput(w.state().task, 1), '第二稿实际文本')
+  assert.equal(savedOutput(w.state().task, 1, 'v1'), '首稿实际文本')
+})
+
+test('盲评发现各有得失，不让主创的 better 覆盖原稿或重复投票；可取回两稿合并', async t => {
+  const w = visualHost(t, [{ preference: 'mixed', finding: '主体清楚但读数被遮挡', action: '保留机位调整文字', test: '查看读数' }])
+  await w.run('plan', visualPlan)
+  w.edit('保留的原版')
+  w.photo(2, 'first')
+  await w.run('checkpoint', { result: '原稿', decision: 'continue', checks: [pass(1, 2, '数字可读')] })
+  w.edit('候选版本')
+  w.photo(4, 'second')
+  const answer = await w.run('checkpoint', { ...done, contrast: { verdict: 'better', reason: '近景更清晰' },
+    checks: [pass(1, 4, '主体更大')] })
+  assert.match(answer, /各有得失|读数被遮挡/)
+  assert.equal(w.state().task.end, '')
+  assert.equal(w.state().task.best.version, 'v1')
+  assert.equal(w.state().task.choice.verdict, 'mixed')
+  await w.run('checkpoint', { ...done, contrast: { verdict: 'better', reason: '主创仍选第二稿' } })
+  assert.equal(w.calls.length, 1)
+  assert.equal(w.state().task.end, '')
+  assert.equal(await w.run('best', { number: 1 }), '保留的原版')
+  assert.equal(await w.run('best', { version: 'v2', number: 1 }), '候选版本')
+})
+
+test('验证工具经实际文件版本比对，不因输出处理重置画面；验证脚本改了成品则立即失效', async t => {
+  const w = workflow(t, '核对交互与画面')
+  let version = 'a'
+  w.ctx.get = name => name === 'fs' ? {
+    resolve: async file => file, contains: () => true,
+    stat: async () => ({ type: 'file', version }),
+  } : undefined
+  await w.run('plan', visualPlan)
+  w.photo = n => w.evidence(n, { scene: 'stable' })
+  w.photo(1)
+  await w.run('checkpoint', { result: '通过', decision: 'continue', checks: [pass(1, 1)] })
+  async function run(command, id) {
+    const exec = { agent: w.agent, signal: w.signal, name: 'pwsh', arguments: { command }, callId: id }
+    const out = await w.events.get('tools/execute')(exec, async () => ({ content: [], value: { exitCode: 0 } }))
+    w.events.get('tools/result')(exec, out)
+  }
+  await run("python '过程文件/visual_sequence.py' | Out-Null; python '过程文件/check.py' | Select-Object -Last 4", 'run')
+  assert.equal(w.state().task.checks[0].status, 'pass')
+  version = 'b'
+  await run('node 过程文件/check.js', 'edit')
+  assert.equal(w.state().task.checks[0].status, 'pending')
+  assert.equal(w.state().task.evidence.at(-1).scope, 'product')
 })

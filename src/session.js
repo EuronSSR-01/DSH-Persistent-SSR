@@ -1,6 +1,8 @@
+import { createRequire } from 'node:module'
 import { recordReceipt } from './evidence.js'
 import { savedOutput } from './candidates.js'
 
+export const release = createRequire(import.meta.url)('../package.json').version
 export const PRESETS = new Set(['standard', 'ptc', 'cordis'])
 export const EVENT = 'plugin:dsh-persistent-ssr/state'
 export const LABELS = {
@@ -63,7 +65,18 @@ export const projection = {
         if (change.versions) task.fileVersions = { ...task.fileVersions, ...change.versions }
         return update(state, { task })
       }
-      if (change.patch) return update(state, { task: { ...state.task, ...change.patch } })
+      if (change.patch) {
+        const task = { ...state.task, ...change.patch }
+        if (change.candidate) {
+          const item = change.candidate
+          const other = (task.history || []).filter(c => c.version !== item.version)
+          task.history = [...other.slice(-5), item]
+        }
+        if (change.useSnapshot) {
+          task.snapshot = task.history.find(c => c.version === change.useSnapshot).snapshot
+        }
+        return update(state, { task })
+      }
       return update(state, change)
     }
     if (!state.enabled) return state
@@ -151,7 +164,7 @@ export function delegationStatus(task) {
 export function status(state) {
   const { view, task } = state
   const limit = state.enabled && state.minutes ? ' · 每个任务上限 ' + state.minutes + ' 分钟' : ''
-  const lines = ['DSH Persistent SSR：' + (state.enabled ? '已开启' : '已关闭') + limit]
+  const lines = ['DSH Persistent SSR：' + (state.enabled ? '已开启' : '已关闭') + limit + ' · v' + release]
   if (!task) return lines[0]
   lines.push(view.label + ' · 检查项 ' + view.passed + '/' + view.total + ' 已通过', task.goal || task.request,
     delegationStatus(task))
@@ -160,8 +173,24 @@ export function status(state) {
     if (checks.length) lines.push(label + '：' + checks.filter(c => c.status === 'pass').length + '/' + checks.length)
   }
   if (task.direction) lines.push('创作意图：' + task.direction)
+  if (task.creative) lines.push('创作策略：' + task.creative)
+  if (task.planIdea) lines.push('独立构思：' + task.planIdea)
+  if (task.history?.length) {
+    lines.push('近期候选：' + task.history.map(c => c.version).join('、') + ' · /persistent candidate 版本 [编号]')
+    const latest = task.history.at(-1)
+    if (latest.strength) lines.push('建议保留：' + latest.strength)
+    if (latest.issue) lines.push('候选缺口：' + latest.issue)
+  }
+  if (task.choice) {
+    const verdicts = { better: '当前更好', equal: '持平', worse: '原版更好', mixed: '各有得失', uncertain: '无法判断', unavailable: '不可用' }
+    lines.push('盲评 ' + task.choice.version + ' 对 ' + task.choice.against + '：' +
+      verdicts[task.choice.verdict] + ' · ' + task.choice.reason)
+  }
+  const decision = task.attempts.findLast(a => a.contrast)
+  if (decision) lines.push('最近取舍 ' + decision.version + '：' + decision.contrast.reason)
+  if (task.end === 'human' || SUCCESS.has(task.end)) lines.push((task.end === 'human' ? '送审版本：' : '交付版本：') + task.version)
   if (task.profiles?.length) lines.push('视觉方法：' + task.profiles.join('、'))
-  if (task.draft?.checks.length) lines.push('已暂存，待补验：' + task.draft.checks.map(c => c.id).join('、'))
+  if (task.draft?.checks.length) lines.push('已暂存（无需重复提交）：' + task.draft.checks.map(c => c.id).join('、'))
   if (task.selfReview) lines.push('仅自检，未经独立复核：' + task.selfReview)
   if (task.review) lines.push('独立意见：' + task.review.review.finding)
   if (task.limits) lines.push('限制：' + task.limits)

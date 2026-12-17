@@ -1,4 +1,5 @@
 import path from 'node:path'
+import { supports, since } from './evidence.js'
 
 // Only keep selected local text outputs returned by DSH's own permitted edits.
 // No background filesystem access, directory traversal, or automatic rollback.
@@ -62,10 +63,37 @@ export async function checkCopy(fs, cwd, copy, signal) {
   return info?.type === 'file' || info?.type === 'directory' ? 'present' : 'missing'
 }
 
-export function savedOutput(task, number) {
-  const kept = task?.snapshot
-  const external = task.best?.copy ? (task.best.copyVerified ? '另存时路径存在' : '模型记录的另存位置') +
-    '（恢复前核对文件）：' + task.best.copy : ''
+// Archive observations independently of a reviewer's acceptance. A failed
+// prototype can still contain the best composition or a useful counterexample.
+export function capture(task, progress, cache, copy) {
+  if (!task.visual || task.limited) return
+  const checks = progress.checks.filter(c => c.kind === 'open' && c.proof === 'image' &&
+    ['pass', 'fail'].includes(c.status) && c.evidence?.ok && !c.evidence.write &&
+    c.evidence.n > Math.max(task.checkedAt, since(task, c, false)) && supports(c.evidence, c))
+  if (!checks.length) return
+  const attempt = progress.attempts.at(-1)
+  return {
+    version: progress.version, serial: task.serial, route: attempt.route, checks,
+    strength: attempt.preserve || checks.find(c => c.status === 'pass')?.finding || '',
+    issue: checks.find(c => c.status === 'fail')?.finding || '',
+    ...(copy || {}), ...(task.artifacts?.length && { snapshot: retain(cache, task, progress.version) }),
+  }
+}
+
+export function historyOf(task) {
+  return (task.history || []).map(({ version, route, strength, issue, snapshot, copy, checks }) => ({
+    version, route, strength, issue, saved: snapshot?.files.length || 0, copy,
+    evidence: checks.map(c => ({ id: c.id, receipt: c.evidence.n, scene: c.evidence.scene, size: c.evidence.dimensions })),
+  }))
+}
+
+export function savedOutput(task, number, version) {
+  const candidate = version === undefined || version === task?.best?.version
+    ? task?.best : task?.history?.find(item => item.version === version)
+  if (version !== undefined && !candidate) throw new Error('未留存该候选，请先查看 status 中的版本。')
+  const kept = version === undefined || candidate === task?.best ? task?.snapshot : candidate?.snapshot
+  const external = candidate?.copy ? (candidate.copyVerified ? '另存时路径存在' : '模型记录的另存位置') +
+    '（恢复前核对文件）：' + candidate.copy : ''
   if (!kept && external && number === undefined) return external
   if (!kept) return '没有已保存的文本副本。版本标识不等于文件备份。'
   if (number !== undefined) {

@@ -1,5 +1,6 @@
 import { timingReport } from './diagnostics.js'
-import { impact, shellEdit } from './changes.js'
+import { conflict, imageDetails } from './scenes.js'
+import { impact, shellImpact } from './changes.js'
 
 export const mutations = new Set(['write', 'edit', 'apply_patch', 'notebook_edit'])
 const internal = /^(?:persistent_|subagent(?:_|$)|.*_goal$|ralph$|run_code$|.*_plan$|send_message$|wait(?:_agent)?$|sleep$|ask_user|todo_write$|list_agents$|list_subagent_models$)/u
@@ -74,7 +75,7 @@ function matchReport(task, result, name, ok, file) {
             !/(?:打开|启动|运行|响应|渲染|loaded|http\s*200|file:\/\/|播放|解码)/iu.test(line))) found = true
       }
     }
-    if (found && timing?.renderer === 'software' && needsHardware.test(c.requirement + c.test)) bad = true
+    if (found && timing?.renderer !== 'hardware' && needsHardware.test(c.requirement + c.test)) bad = true
     if (bad || (!ok && found)) failures.push(c.id)
     else if (found) matches.push(c.id)
   }
@@ -90,7 +91,7 @@ function hasArtifact(result, name) {
 }
 
 // Keep only references and matched IDs, never shell input or full report output.
-export function receipt(task, exec, result, modalities, cwd) {
+export function receipt(task, exec, result, modalities, cwd, observed) {
   if (!exec.callId || internal.test(exec.name)) return
   const value = result.value
   const exit = value?.exitCode ?? value?.exit_code ?? value?.code
@@ -101,17 +102,18 @@ export function receipt(task, exec, result, modalities, cwd) {
     .filter(type => ['image', 'audio', 'video'].includes(type) && modalities.includes(type)))]
   const file = exec.arguments?.file_path
   const native = mutations.has(exec.name)
-  const write = native || shellEdit(task, exec, cwd)
+  const shell = shellImpact(task, exec, cwd, observed)
+  const write = native || !!shell
   const entry = { n: task.serial + 1, call: exec.callId, tool: exec.name, ok, media, write }
   if (typeof file === 'string') entry.file = file
-  if (media.includes('image') && value?.image?.width && value.image.height) {
-    entry.dimensions = value.image.width + '×' + value.image.height
+  if (media.includes('image')) {
     const ref = result.content.find(b => b.type === 'image')?.attachment
+    Object.assign(entry, imageDetails(file, value?.image, ref))
     if (ref?.attachmentId && task.visual) entry.imageRef = ref
   }
   if (write) {
-    if (ok || value?.operations?.some(op => op.changes?.length) || (!native && typeof exit === 'number')) {
-      const changes = native ? impact(task, exec, value, cwd) : { scope: 'product', affected: task.checks.map(c => c.id) }
+    if (ok || value?.operations?.some(op => op.changes?.length) || (shell && (observed || typeof exit === 'number'))) {
+      const changes = native ? impact(task, exec, value, cwd) : shell
       Object.assign(entry, changes)
     }
   } else {
@@ -136,7 +138,7 @@ export function recordReceipt(task, entry) {
   const next = { ...task, evidence, serial: entry.n }
   if (product) {
     next.lastWrite = entry.n
-    next.draft = null
+    if (task.draft) next.draft = { version: task.draft.version, checks: task.draft.checks }
     if (task.phase === 'handoff') next.phase = 'work'
   }
   if (affected.length) {
@@ -145,14 +147,15 @@ export function recordReceipt(task, entry) {
     for (const id of affected) next.invalidated[id] = entry.n
     next.checks = task.checks.map(c => affected.includes(c.id) ? pending(c) : c)
     if (next.draft) {
-      next.draft = { ...task.draft, checks: task.draft.checks.filter(c => !affected.includes(c.id)) }
+      const checks = next.draft.checks.filter(c => !affected.includes(c.id))
+      next.draft = checks.length ? { version: next.draft.version, checks } : null
     }
   }
   return next
 }
 
 export function supports(entry, check) {
-  return check.proof === 'tool' ? entry.matches?.includes(check.id) === true : entry.media.includes(check.proof)
+  return check.proof === 'tool' ? entry.matches?.includes(check.id) === true : entry.media.includes(check.proof) && !conflict(entry, check)
 }
 
 export function since(task, check, changed) {
