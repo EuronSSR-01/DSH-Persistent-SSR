@@ -1,9 +1,10 @@
 import { randomUUID } from 'node:crypto'
 import { active, resumable, status, delegationStatus } from './session.js'
-import { startTask, plan, evaluate, receipt, describe, mutations, suggestions, projectRestriction, EvidenceGap } from './task.js'
+import { startTask, plan, evaluate, receipt, describe, mutations, suggestions, projectRestriction, EvidenceGap, candidate } from './task.js'
 import { remember, retain, savedOutput } from './candidates.js'
 import { Delegations, reviewRequest, reviewResult, scopeChild } from './delegation.js'
 import { POLICY, registerTools } from './tools.js'
+import { candidateAdvice, visualAdvice } from './visual.js'
 
 function notice(text) {
   return Object.freeze({
@@ -21,13 +22,32 @@ const stopRequest = /^(?:请|先|现在|就)*(?:停止|停下|暂停|别做了|�
 const restricted = ['subagent', 'subagent_fork', 'workflow', 'ralph', 'create_goal', 'update_goal']
 const closingTools = new Set(['persistent_status', 'todo_write', 'present'])
 
-function closingCall(exec) {
+function closingCall(exec, jobs) {
   if (closingTools.has(exec.name)) return true
+  if (exec.name === 'job_kill') return jobs.has(exec.arguments?.job_id)
   if (exec.name !== 'run_code' || exec.arguments.sandbox_permissions) return false
   // PTC wraps native tools. Only a single literal closing call, never a general program.
-  const call = /^\s*(?:inspect\(\s*|return\s+)?await\s+tools\.(persistent_status|todo_write)\(\s*(\{[\s\S]*\})\s*\)\s*\)?\s*;?\s*$/u.exec(exec.arguments.code)
+  const call = /^\s*(?:inspect\(\s*|return\s+)?await\s+tools\.(persistent_status|todo_write|job_kill)\(\s*(\{[\s\S]*\})\s*\)\s*\)?\s*;?\s*$/u.exec(exec.arguments.code)
   if (!call) return false
-  try { JSON.parse(call[2]); return true } catch { return false }
+  try { return closingCall({ name: call[1], arguments: JSON.parse(call[2]) }, jobs) } catch { return false }
+}
+
+function repeatHint(record, entry, exec) {
+  if (entry.write) {
+    record.previousTest = null
+    record.repeat = ''
+    return
+  }
+  const input = exec.arguments?.command || (entry.media.length ? entry.file : '')
+  if (!input || (entry.ok && !entry.media.length && !entry.matches?.length)) return
+  const previous = record.previousTest
+  if (previous && previous.tool === exec.name && previous.input === input &&
+      previous.cwd === exec.arguments?.workdir && previous.ok === entry.ok) {
+    record.repeat = entry.ok ? '重复使用同一输入。若结果无变化，复用有效记录，只补未验证项，不必再跑全套。'
+      : '相同调用重复失败。先定位是验证脚本、输入、环境还是产品问题，用最小失败样本检查再复验。'
+  }
+  // Local comparison only. Never put command text in plugin session events.
+  record.previousTest = { tool: exec.name, input, cwd: exec.arguments?.workdir, ok: entry.ok }
 }
 
 export function createController({ ctx, read, write, blocked }) {
@@ -45,19 +65,26 @@ export function createController({ ctx, read, write, blocked }) {
     if (sessions.has(agent)) return
     const record = {
       modalities: [], timer: null, busy: false, generation: 0, errors: 0, compacted: false,
-      outputs: new Map(), projectRule: '', gap: null,
+      outputs: new Map(), projectRule: '', gap: null, jobs: new Set(), promptedAt: null,
     }
     record.pool = new Delegations(ctx, agent, children, running => {
       if (current(agent)) patch(agent, { running })
-    }, mode => {
+    }, (mode, id, duty) => {
       const task = current(agent)
       if (!task) return
       const counts = { delegated: 0, explored: 0, reviewed: 0, ...task.counts }
       counts.delegated++
       if (mode === 'explore') counts.explored++
       else if (mode) counts.reviewed++
-      patch(agent, { counts })
+      const assignment = { id, duty, automatic: !!mode, state: 'running' }
+      patch(agent, { counts, assignments: [...(task.assignments || []), assignment] })
     })
+    record.pool.settled = (id, state) => {
+      const task = read(agent).task
+      if (task?.assignments?.some(job => job.id === id)) {
+        patch(agent, { assignments: task.assignments.map(job => job.id === id ? { ...job, state } : job) })
+      }
+    }
     const tools = agent.ctx.tools
     const cleanups = []
     try {
@@ -79,7 +106,11 @@ export function createController({ ctx, read, write, blocked }) {
           if (conflict) return conflict
         }
         if (active(task) && !task.checks.length && mutations.has(exec.name)) return '写入前请先用 persistent_plan 固定验收标准。'
-        if (task?.end && !task.closed && !closingCall(exec)) return describe(task)
+        if (task?.end && !task.closed && !closingCall(exec, record.jobs)) return describe(task)
+        if (active(task) && mutations.has(exec.name) && record.promptedAt === task.checkedAt &&
+            !task.inspected && candidate(task)) {
+          return '已有首个候选。先用 persistent_checkpoint 记录实际优缺点与证据，失败可填 fix，方向有疑问用 review，再继续修改。'
+        }
       }))
       cleanups.push(registerTools(agent, (name, args, signal) => run(agent, name, args, signal)))
       cleanups.push(agent.ctx.systemPrompt.section({
@@ -193,6 +224,8 @@ export function createController({ ctx, read, write, blocked }) {
           ...check, suggestions: suggestions(task, check, changed),
         })), previous: task.inherited, evidence: task.evidence, version: task.version,
         end: task.end, reason: task.reason, delegation: delegationStatus(task), counts: task.counts,
+        assignments: task.assignments, profiles: task.profiles, delivery: task.delivery,
+        draft: task.draft?.checks.map(c => c.id), activeJobs: [...record.jobs],
         saved: task.snapshot ? savedOutput(task) : undefined,
         attempts: task.attempts.slice(-6), best: task.best, next: task.next, phase: task.phase,
         running: [...record.pool.jobs.keys()], capabilities: record.modalities,
@@ -210,7 +243,7 @@ export function createController({ ctx, read, write, blocked }) {
     }
     try {
       if (name === 'persistent_plan') {
-        const fixed = plan(task, args, record.projectRule || projectRestriction(agent.session))
+        const fixed = plan(task, args, record.projectRule || projectRestriction(agent.session), record.modalities)
         if (fixed.complex && fixed.allowDelegation) {
           try {
             if (!ctx.subagents.capacityOf(agent).limit) throw new Error('DSH 未开放并发名额')
@@ -225,8 +258,13 @@ export function createController({ ctx, read, write, blocked }) {
         const planned = current(agent)
         const review = !planned.complex ? '' : planned.allowDelegation ? '结束前需要独立复核。'
           : planned.mandatory ? '必要复核受限，不能自行批准通过。' : '交付前需强化自检，标明未独立复核。'
-        return [describe(planned), delegationStatus(planned), review,
-          ...planned.checks.map(check => check.id + '. ' + check.requirement + ' · ' + check.proof)].filter(Boolean).join('\n')
+        const unavailable = planned.checks.filter(c => c.kind === 'open' && ['image', 'video', 'audio'].includes(c.proof) &&
+          !record.modalities.includes(c.proof))
+        return [describe(planned), delegationStatus(planned), review, visualAdvice(planned), planned.delivery,
+          unavailable.length && '当前不能感知 ' + [...new Set(unavailable.map(c => c.proof))].join('、') +
+            '。分开验证可测行为；无感知能力的质量项标 unable，留下可审阅入口，用 human 交付，不反复转码。',
+          ...planned.checks.map(check => check.id + '. ' + check.requirement + ' · ' + check.kind + '/' + check.proof +
+            (check.proof === 'tool' ? ' · 实测结果标识：' + (check.marker || check.test) : ''))].filter(Boolean).join('\n')
       }
       if (name === 'persistent_delegate') {
         if (!task.checks.length) throw new Error('先固定目标和验收范围。')
@@ -240,9 +278,10 @@ export function createController({ ctx, read, write, blocked }) {
         return JSON.stringify(reports)
       }
       if (task.running) throw new Error('先调用 persistent_collect 回收委派，整合并独立验证后再作阶段决定。')
+      if (args.keepJobs?.some(id => !record.jobs.has(id))) throw new Error('keepJobs 只能指定本任务仍在运行的作业。')
       let evaluation
       try {
-        evaluation = evaluate(task, args)
+        evaluation = evaluate({ ...task, capabilities: record.modalities }, args)
       } catch (err) {
         if (!(err instanceof EvidenceGap)) throw err
         const same = record.gap?.serial === task.serial && record.gap.reason === err.message
@@ -253,7 +292,7 @@ export function createController({ ctx, read, write, blocked }) {
           patch(agent, { end: 'blocked', reason: '同一项连续四次缺少有效证据，未通过验收。', next })
           return describe(read(agent).task) + '\n' + next
         }
-        patch(agent, { next })
+        patch(agent, { next, draft: err.draft || null })
         return next
       }
       record.gap = null
@@ -272,7 +311,10 @@ export function createController({ ctx, read, write, blocked }) {
         patch(agent, accepted || !best ? { ...promotion, ...conclusion } : conclusion)
       } else patch(agent, { ...progress, ...promotion })
       const result = read(agent).task
-      if (result.end) clearTimeout(record.timer)
+      if (result.end) {
+        clearTimeout(record.timer)
+        for (const id of args.keepJobs || []) record.jobs.delete(id)
+      }
       return describe(result) + (result.reason ? '\n依据：' + result.reason : '') +
         (result.best ? '\n已记录最佳版本：' + result.best.version + ' · ' + result.best.basis : '') +
         (result.snapshot ? '\n' + savedOutput(result) : '')
@@ -327,6 +369,10 @@ export function createController({ ctx, read, write, blocked }) {
       signal.throwIfAborted()
       const task = startTask(editing ? state.task.request + '\n最新修正：' + input : input, state.minutes, editing ? state.task : null)
       record.outputs.clear()
+      record.previousTest = null
+      record.repeat = ''
+      record.promptedAt = null
+      if (!editing) record.jobs.clear()
       if (editing) {
         task.deadline = state.task.deadline
         task.next = '根据用户最新修正更新验收要求，仅复用不受影响的事实。'
@@ -373,6 +419,21 @@ export function createController({ ctx, read, write, blocked }) {
         task.goal + '。限制：' + task.limits + '。' + describe(task))
       return { ...decision, messages: [...decision.messages, reminder] }
     }
+    if (record.repeat) {
+      const reminder = notice(record.repeat)
+      record.repeat = ''
+      return { ...decision, messages: [...decision.messages, reminder] }
+    }
+    const observed = candidate(task)
+    if (observed && record.promptedAt !== task.checkedAt) {
+      record.promptedAt = task.checkedAt
+      const direction = task.best ? '对照最佳版 ' + task.best.version + '，给出 contrast 及退步或改善的具体依据。' :
+        '先评估首版，不要等到交付才首次验收。'
+      const focus = candidateAdvice(task, task.evidence.find(e => e.n === observed.receipt))
+      const reminder = notice(direction + focus + '已取得候选证据 #' + observed.receipt + '（核对标准 ' + observed.id +
+        '）。下次改动前用 persistent_checkpoint 提交实际表现和证据；需修复填 fix，继续填 continue，方向存疑填 review。')
+      return { ...decision, messages: [...decision.messages, reminder] }
+    }
     return decision
   })
 
@@ -382,12 +443,17 @@ export function createController({ ctx, read, write, blocked }) {
     const task = current(agent)
     if (!task || exec.signal.aborted) return
     const record = sessions.get(agent)
-    const entry = receipt(task, exec, result, record.modalities)
+    const cwd = mutations.has(exec.name) ? ctx.workingDirectory.get(agent.session) : undefined
+    const entry = receipt(task, exec, result, record.modalities, cwd)
     if (child && !entry?.write) return
-    if (entry?.write && entry.ok && task.artifacts?.length) {
-      remember(record.outputs, task, ctx.workingDirectory.get(agent.session), result.value)
+    if (entry?.write && (entry.ok || entry.scope) && task.artifacts?.length) {
+      if (cwd) remember(record.outputs, task, cwd, result.value)
+      else record.outputs.clear()
     }
-    if (entry) write(agent, { receipt: entry })
+    if (entry) {
+      repeatHint(record, entry, exec)
+      write(agent, { receipt: entry })
+    }
     if (exec.name.startsWith('persistent_') && exec.name !== 'persistent_status') {
       record.errors = result.isError ? record.errors + 1 : 0
       if (record.errors >= 4) {
@@ -421,10 +487,22 @@ export function createController({ ctx, read, write, blocked }) {
   })
 
   ctx.on('session/event', (session, event) => {
-    if (event.type !== 'turn/end' && event.type !== 'compaction/end') return
+    if (!['turn/end', 'compaction/end', 'job/registered', 'job/settled'].includes(event.type)) return
     const agent = ctx.agents.get(session.header.id)
     const record = sessions.get(agent)
     if (!record) return
+    // Registration and settlement are ordered even if the job finishes before tools/result.
+    if (event.type === 'job/registered') {
+      const { owner, kind, jobId, toolCall } = event.data
+      if (owner === agent.id && toolCall?.callId && ['pwsh', 'bash'].includes(kind) && current(agent)) {
+        record.jobs.add(jobId)
+      }
+      return
+    }
+    if (event.type === 'job/settled') {
+      record.jobs.delete(event.data.jobId)
+      return
+    }
     if (event.type === 'compaction/end') {
       record.compacted = true
       return
@@ -437,7 +515,7 @@ export function createController({ ctx, read, write, blocked }) {
     bind, unbind, stop, interrupt, resume,
     onChild(agent) {
       const child = children.get(agent.id)
-      if (child) scopeChild(agent, child.spec)
+      if (child) scopeChild(agent, child.spec, ctx.workingDirectory)
     },
     async dispose() {
       await Promise.all([...sessions.keys()].map(unbind))

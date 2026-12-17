@@ -1,0 +1,109 @@
+// Methods are selected for this work, not appended to every session's system prompt.
+const methods = [
+  ['3D', /3d|三维|建模|投影|布料材质|three\.?js|webgl|机位|渲染场景/iu,
+    '先用灰模看近中远景和主体轮廓；固定场景试机位、焦距或主光，确认空间与材质层次后再精修。'],
+  ['2D', /2d|二维|插画|绘画|像素|手绘|图标|剪影|海报|平面设计/iu,
+    '先做小稿看轮廓、负空间和明暗分组，再定色彩与细节；缩小后主体也要可辨。'],
+  ['界面', /界面|网站|网页|页面|前端|落地页|大屏|仪表盘|应用程序|\bui\b|dashboard|website|web ?app/iu,
+    '用真实内容试首屏，按阅读顺序调整主次、字重与留白；在目标尺寸看窄屏、弹层和操作状态。'],
+  ['动效', /动画|动效|动态效果|动态的?网页|飘动|运动轨迹|布料模拟|流动效果|animation|motion design/iu,
+    '先试关键姿态、预备与收尾；检查缓急、重量、惯性、跟随、镜头连续性和注意力。实测轨迹、帧时间、快速切换及中断恢复。'],
+  ['风格', /风格|画风|质感|像素|复古|写实|风格化|style transfer/iu,
+    '拆解目标的形状、笔触、材质、用色与禁忌，先试关键局部，删掉冲突的装饰。'],
+  ['参考还原', /参考图|参照图|还原|照着|附图|原图|reference image/iu,
+    '在相同尺寸并排看授权参考与成品，先对齐主体比例、位置和色块，再看局部差异。参考图不能充当成品证据。'],
+  ['数据', /图表|大屏|数据可视化|仪表盘|dashboard|chart/iu,
+    '确定最重要的读数和视觉编码，核对比例、刻度、单位与取值；检查标注遮挡和小屏阅读。'],
+  ['游戏与模拟', /游戏|模拟器|布料|物理模拟|gameplay|\bgame\b/iu,
+    '用可玩片段验证空间可读性、物理可信度、输入反馈和状态变化；普通、极端操作都要看。'],
+  ['影视', /短片|视频|影视|运镜|分镜|电影感|\bvideo\b/iu,
+    '先用分镜试景别、视线衔接和情绪递进；完整观看时评节奏与声画关系，抽帧只检查局部。'],
+  ['版式', /ppt|幻灯片|演示文稿|海报|封面|版式|平面设计|slides|poster/iu,
+    '用关键页试标题、图文比例与叙事节奏，对照品牌规范并在最终输出尺寸检查版面。'],
+]
+
+const creating = /画一|绘制|设计|还原|生成|制作|实现|开发|新建|创建|交付|做一|做个|写一个|搭建|美化|重做|重绘|优化.{0,8}(?:视觉|构图|设计|风格|动效|画面)|\b(?:design|build|create|render|redesign)\b/iu
+const narrow = /(?:只|仅)(?:需|要|允许)?(?:修复|修改|调整|修|改|处理)|(?:不要|不得|不许|禁止|不)(?:重新设计|改动?(?:设计|样式|画面|布局|视觉|外观|界面))|do not redesign/iu
+const motion = /动画|动效|动态的?网页|飘动|运动轨迹|布料模拟|运镜|短片|(?:制作|生成|交付|创作).{0,12}视频|\banimation\b|motion design/iu
+
+export function visualPlan(request, args, checks) {
+  const intent = args.goal + '\n' + request.split('\n最新修正：').at(-1)
+  const text = (args.goal + '\n' + request).replace(/(?:不使用|禁止使用|禁止加载|不要使用)[^。；;\n]*/gu, '')
+  const art = checks.filter(c => c.kind === 'open' && ['image', 'video'].includes(c.proof))
+  const staticOnly = /仅静态|纯静态(?:画面|图|海报)|只(?:要|做)静态|(?:不需要|不做|不要|禁止|不得)(?:任何|添加|使用)?(?:动效|动画)/u.test(intent)
+  const profiles = methods.filter(([name, pattern]) => pattern.test(text) && !(staticOnly && name === '动效')).map(([name]) => name)
+  const limited = narrow.test(intent) || /只讨论|只读|仅分析|仅提供方案|不要开始|检查现有代码/u.test(intent)
+  const nonVisual = /命令行|\bcli\b|后端接口|批量(?:压缩|转换|重命名)|图片格式转换/iu.test(intent) && !/可视化|交互界面|图形界面|海报|绘制/u.test(intent)
+  const visual = !!art.length || args.visual === true || (!limited && !nonVisual && creating.test(intent) &&
+    (profiles.length > 0 || /画面|视觉稿|图像|图片|海报|绘制|画一/u.test(intent)))
+  if (!limited && /(?:制作|创作|交付|生成|合成).{0,12}(?:音频|音乐|配乐|歌曲|交响乐)/u.test(intent) &&
+      !checks.some(c => c.kind === 'open' && c.proof === 'audio')) {
+    checks.push({ kind: 'open', proof: 'audio', requirement: '听感及节奏符合用户要求',
+      test: '实际听评关键段落，不能只看音轨或波形。缺少能力时标 unable，提供可播放入口。' })
+  }
+  if (!visual) return { visual: false }
+  const animated = !limited && !staticOnly && (motion.test(text) || art.some(c => c.proof === 'video'))
+  if (!art.length || (animated && creating.test(intent) && !art.some(c => c.proof === 'image'))) {
+    checks.push({
+      kind: 'open', proof: 'image', requirement: '实际成品符合原题的视觉重点和指定风格',
+      test: '查看实际尺寸与缩略图，评价主体、光影、层次和遮挡；改版与最佳画面对照。',
+    })
+  }
+  if (animated) {
+    if (!checks.some(c => c.kind === 'hard' && c.proof === 'tool' &&
+        /动态|动画|动效|运动|时序|转场|帧|镜头|播放|轨迹|motion|animation/iu.test(c.requirement + c.test))) {
+      checks.push({ kind: 'hard', proof: 'tool', marker: 'motionSequence',
+        requirement: '实测原题要求的运动或播放过程', test: '记录关键时刻、状态或轨迹；交互动效检查触发与中断。' })
+    }
+    if (!art.some(c => c.proof === 'video')) {
+      checks.push({ kind: 'open', proof: 'video', requirement: '动态节奏、连续性和表现力符合创作意图',
+        test: '完整观看运动过程，缺少观看能力时标 unable，留下可审阅入口。' })
+    }
+  }
+  return { visual, profiles: limited ? [] : profiles, limited }
+}
+
+export function visualAdvice(task, blind = false) {
+  if (!task.visual) return ''
+  if (task.limited) return '只核查受改动影响的画面，保持原设计。'
+  const focus = methods.filter(([name]) => task.profiles?.includes(name))
+    .map(([name, , method]) => name + '：' + method)
+  return [
+    blind
+      ? '独立盲审：先看实际画面再看报告。第一眼看到什么？去掉文字后主体还成立吗？指出最影响质量的一处，能删则删；给出观察、可能原因、可执行改法与同条件验证。无实质缺口时不为偏好返工。'
+      : '先按用户风格确定主角、情绪、视线顺序和要避免的干扰。方向有疑点才做低成本试验，不强制多稿。先看真实候选，保留可恢复的最佳版再改。完整工程或二进制另存到授权路径。',
+    ...focus,
+    '在允许且有工具时，用缩略图、灰度/曝光、色彩分布、边界或连续帧定位问题，不用数字代替审美。只改变有依据的因素，同输入同尺寸择优；无收益时保留更简单稳定的版本。',
+  ].join('\n')
+}
+
+// Require an actual handoff only for deliverables, not for a discussion or a local investigation.
+export function deliveryMethod(request, goal) {
+  const intent = goal + '\n' + request.split('\n最新修正：').at(-1)
+  if (!creating.test(intent) || narrow.test(intent) ||
+      /只讨论|只读|仅分析|仅提供方案|不要(?:运行|执行|测试)|禁止(?:运行|执行|测试)|不允许运行|不要开始|do not (?:run|test)/iu.test(intent)) return ''
+  if (/游戏|可玩|\bgame\b/iu.test(intent)) return '从交付入口启动，实际操作核心玩法并核对反馈。'
+  if (/(?:直接打开|单文件|双击).{0,12}html|html.{0,12}(?:直接打开|单文件|双击)/iu.test(intent)) {
+    return '按用户方式直接打开最终 HTML，离线实测关键交互；不能只用开发服务器验证。'
+  }
+  if (/网站|网页|页面|大屏|前端|仪表盘|交互界面|web ?app|dashboard|\bhtml\b/iu.test(intent)) {
+    return '从交付目录按说明重新打开最终网页，验证加载及关键操作。临时地址不能作为唯一入口；需要服务时给出可复用启动方式。'
+  }
+  if (/命令行|\bcli\b|可执行脚本/iu.test(intent)) return '按交付说明执行实际命令，核对退出状态和输出。'
+  if (/桌面应用|桌面程序|客户端软件|可执行程序/iu.test(intent)) return '从用户入口启动最终程序，验证主要操作。'
+  if (/ppt|幻灯片|演示文稿|excel|word文档|pdf|docx|xlsx/iu.test(intent)) return '实际打开最终文件，核对完整性、关键内容和排版。'
+  if (/短片|(?:制作|生成|交付|创作).{0,12}(?:音频|视频|音乐|配乐)|\.(mp4|wav|mp3)\b/iu.test(intent)) return '实际解码或播放最终文件，核对时长、轨道及用户指定规格。'
+  if (/研究报告|调研报告/u.test(intent)) return '沿报告中的关键结论回查原始依据，确认读者能据此作出所需判断。'
+  return ''
+}
+
+export function candidateAdvice(task, entry) {
+  if (!task.visual || task.limited) return ''
+  const size = entry?.dimensions ? '当前观察尺寸 ' + entry.dimensions + '，注意与交付尺寸的差异。' : ''
+  const methods = task.profiles || []
+  const test = methods.includes('参考还原') ? '按相同尺寸对照参考与实作，先看比例和位置再看色差。'
+    : methods.includes('3D') ? '若主体不清，固定模型只试机位或曝光，比较轮廓和遮挡。'
+      : methods.includes('动效') ? '检查起止与转折时刻、速度和帧间跳变，不凭静帧判断节奏。'
+        : '看缩小后第一眼的焦点及原尺寸细节，优先删减干扰。'
+  return size + test + '只针对明确短板试改；没有实质收益就收尾。'
+}

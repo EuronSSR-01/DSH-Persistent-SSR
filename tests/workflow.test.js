@@ -3,12 +3,12 @@ import assert from 'node:assert/strict'
 import path from 'node:path'
 import { createController } from '../src/controller.js'
 import { EVENT, projection, status } from '../src/session.js'
-import { startTask, projectRestriction, forbidsDelegation } from '../src/task.js'
+import { startTask, projectRestriction, forbidsDelegation, receipt } from '../src/task.js'
 import { savedOutput } from '../src/candidates.js'
 
 const check = { requirement: '入口可用', test: '打开入口', kind: 'hard', proof: 'tool' }
 const plan = { goal: '检查成品', limits: '仅本地', checks: [check] }
-const pass = (id, receipt, finding = '入口可正常打开') => ({ id, receipt, status: 'pass', finding })
+const pass = (id, receipt, finding = '入口可正常打开') => ({ id, ...(receipt === undefined ? {} : { receipt }), status: 'pass', finding })
 const done = { decision: 'completed', result: '实际入口已测', challenge: '检查小屏下是否遮挡' }
 const enough = { verdict: 'sufficient', finding: '入口可用，窄屏按钮可见', action: '', test: '' }
 
@@ -23,7 +23,7 @@ function workflow(t, request, reviews = []) {
   const agent = {
     id: 'main', session: {}, model: { current: () => ({ provider: 'offline', model: 'fixture' }) },
     ctx: {
-      systemPrompt: { section: () => noop }, workingDirectory: { get: () => process.cwd() },
+      systemPrompt: { section: () => noop },
       tools: {
         register(spec) { tools.set(spec.name, spec); return noop },
         guard(fn) { guard = fn; return noop }, get: noop,
@@ -31,8 +31,9 @@ function workflow(t, request, reviews = []) {
     },
   }
   const ctx = {
+    agents: { get: id => id === agent.id ? agent : undefined },
     on: (name, fn) => events.set(name, fn), get: noop, systemPrompt: { getSectionOrder: () => 0 },
-    workingDirectory: agent.ctx.workingDirectory,
+    workingDirectory: { get: () => process.cwd() },
     llm: { resolveModelInfo: async () => ({ reasoning: { efforts: [{ id: 'max' }] } }) },
     subagents: {
       capacityOf: () => ({ limit: 2, running: 0 }), resolveMaxDepth: () => 1,
@@ -54,9 +55,19 @@ function workflow(t, request, reviews = []) {
   return {
     calls, ctx, events, agent, signal, guard, state: () => state,
     run: (name, args = {}) => tools.get('persistent_' + name).execute(args, { agent, signal }),
+    step: () => events.get('agent/pre-step')({
+      agent, messages: [], modelSelection: agent.model.current(), signal,
+    }, async () => ({ kind: 'enter', messages: [] })),
+    result(name, text, value = {}) {
+      events.get('tools/result')({ agent, signal, name, callId: 'call' + (state.task.serial + 1) }, {
+        isError: false, value, content: [{ type: 'text', text }],
+      })
+    },
     evidence(n, options = {}) {
-      write(agent, { receipt: { n, call: 'call' + n, tool: 'read_image', file: 'preview.png', media: ['image'],
-        ok: true, write: false, ...options } })
+      const entry = receipt({ ...state.task, serial: n - 1 }, {
+        name: 'browser_check', callId: 'call' + n, arguments: { file_path: 'preview.png' },
+      }, { content: [{ type: 'text', text: '打开入口：HTTP 200' }, { type: 'image' }] }, ['image'])
+      write(agent, { receipt: { ...entry, ...options } })
     },
     edit(text) {
       events.get('tools/result')({ agent, signal, name: 'edit', callId: 'edit' + state.task.serial }, {
@@ -186,4 +197,215 @@ test('只保留选定原生输出，越界、遗漏和超限不能伪装成完�
   await w.run('checkpoint', { ...done, checks: [pass(1, 2)] })
   assert.match(savedOutput(w.state().task), /未留存.*index.html、style.css/)
   assert.throws(() => savedOutput(w.state().task, 1), /编号/)
+})
+
+test('目录清单和图片不能证明交互；逐项验收同一份报告，不在状态里复制输出', async t => {
+  const w = workflow(t, '核对两项交互')
+  await assert.rejects(w.run('plan', { ...plan, checks: [{ ...check, marker: 'PASS' }] }), /具体测试名/)
+  await assert.rejects(w.run('plan', { ...plan, checks: [
+    { ...check, marker: 'chartHover' }, { ...check, marker: 'charthover' },
+  ] }), /各自的结果标识/)
+  await w.run('plan', { ...plan, checks: [
+    { ...check, test: '悬停取值', marker: 'chartHover' },
+    { ...check, test: '关闭动画', marker: 'reduced-motion' },
+  ] })
+  w.result('pwsh', 'Name Mode Length\ndist d-----\nsrc d-----\nREADME.md 100\nchartHover.log 99\nTrue')
+  w.result('read_image', '<path>chartHover.png</path>\n<type>image</type>')
+  w.result('pwsh', 'chartHover: 19/19')
+  const finish = (a, b) => w.run('checkpoint', { ...done, checks: [pass(1, a), pass(2, b)] })
+  assert.match(await finish(1, 1), /待补验.*#1.*chartHover.*#3/)
+  assert.match(await finish(2, 2), /待补验.*#2.*chartHover/)
+  assert.match(await finish(3, 3), /待补验.*标准 2.*reduced-motion/)
+  assert.equal(w.state().view.passed, 0)
+  w.result('pwsh', 'chartHover: FAIL\nreduced-motion')
+  assert.deepEqual(w.state().task.evidence.at(-1).matches, [])
+  w.result('read', 'chartHover: 19/19\nreduced-motion: 连续帧未变化\nprivate-debug-data')
+  const info = JSON.parse(await w.run('status'))
+  assert.deepEqual(info.evidence.map(e => e.matches), [[], [], [1], [], [1, 2]])
+  assert.doesNotMatch(JSON.stringify(info), /private-debug-data/)
+  assert.match(await finish(5, 5), /完成/)
+})
+
+test('电厂只报硬性要求也补视觉标准；首个可用版本提醒一次，修改前复核，换版不能跳过比较', async t => {
+  const w = workflow(t, '请一次性实现一个完整、可运行的「福州智慧电厂」前端运行大屏。', [enough, enough])
+  await w.run('plan', { ...plan, complex: true })
+  assert.equal(w.state().task.checks[1].kind, 'open')
+  w.evidence(1)
+  assert.deepEqual((await w.step()).messages, [])
+  w.edit('首版')
+  w.evidence(3)
+  assert.match((await w.step()).messages[0].content[0].text, /首版.*#3/)
+  assert.deepEqual((await w.step()).messages, [])
+  assert.match(w.guard({ name: 'apply_patch' }), /persistent_checkpoint/)
+  assert.match(await w.run('checkpoint', { decision: 'continue', result: '继续' }), /请先评估当前候选/)
+  await w.run('checkpoint', { decision: 'fix', version: 'first', result: '细节有提升空间',
+    checks: [pass(1, 3), pass(2, 3, '机组可辨，但灯光较亮')] })
+  assert.equal(w.calls.length, 1)
+  assert.equal(w.guard({ name: 'edit' }), undefined)
+  w.edit('第二版')
+  w.evidence(5)
+  assert.match((await w.step()).messages[0].content[0].text, /最佳版 first/)
+  assert.match(await w.run('checkpoint', { ...done, version: 'new', unchanged: [2], checks: [pass(1, 5)] }), /不能用 unchanged/)
+  await w.run('checkpoint', { ...done, version: 'new', checks: [pass(1, 5), pass(2, 5, '厂房亮部细节可见')],
+    contrast: { verdict: 'better', reason: '保留轮廓，降低过曝' } })
+  assert.equal(w.state().task.counts.reviewed, 2)
+  assert.equal(w.state().task.end, 'completed')
+})
+
+test('受阻后只允许关闭本轮已启动且未结束的后台作业；PTC 不可夹带命令', async t => {
+  const w = workflow(t, '检查本地演示')
+  await w.run('plan', plan)
+  function register(jobId, kind, owner = 'main') {
+    w.events.get('session/event')({ header: { id: 'main' } }, {
+      type: 'job/registered', data: { owner, jobId, kind, toolCall: { callId: 'call-' + jobId } },
+    })
+  }
+  register('dev', 'pwsh')
+  register('preview', 'bash')
+  register('other', 'pwsh', 'another-session')
+  register('worker', 'subagent')
+  w.result('read', 'started background job other', { kind: 'background', jobId: 'other' })
+  await w.run('checkpoint', { decision: 'blocked', result: '缺浏览器', challenge: '无可运行的浏览器', next: '提供浏览器' })
+  assert.equal(w.state().task.end, 'blocked')
+  const kill = job_id => w.guard({ name: 'job_kill', arguments: { job_id } })
+  assert.equal(kill('dev'), undefined)
+  assert.ok(kill('other'))
+  assert.ok(kill('worker'))
+  assert.ok(kill('unknown'))
+  const ptc = code => w.guard({ name: 'run_code', arguments: { code } })
+  assert.equal(ptc('await tools.job_kill({"job_id":"preview"})'), undefined)
+  assert.ok(ptc('await tools.job_kill({"job_id":"other"})'))
+  assert.ok(ptc('await tools.job_kill({"job_id":"dev"}); await tools.write({})'))
+  w.events.get('session/event')({ header: { id: 'main' } }, { type: 'job/settled', data: { jobId: 'dev' } })
+  assert.ok(kill('dev'))
+  assert.ok(w.guard({ name: 'pwsh' }))
+})
+
+test('一份报告自动关联多项，歧义和缺口一起反馈，补交时复用同版本暂存项', async t => {
+  const w = workflow(t, '检查两处交互和新版截图')
+  await w.run('plan', { ...plan, checks: [
+    { ...check, marker: 'chartHover' }, { ...check, marker: 'alarmFocus' },
+    { ...check, proof: 'image' }, { ...check, marker: 'restoreView' },
+  ] })
+  w.result('pwsh', '[PASS] chartHover :: 19/19\nalarmFocus: 3/3')
+  w.evidence(2)
+  w.evidence(3)
+  const submit = checks => w.run('checkpoint', { ...done, checks })
+  const missing = await submit([pass(1), pass(2), pass(3), pass(4)])
+  assert.match(missing, /标准 3.*多条.*#2.*#3.*\n标准 4.*restoreView/)
+  assert.deepEqual(JSON.parse(await w.run('status')).draft, [1, 2])
+  assert.equal(w.state().view.passed, 0)
+  w.result('pwsh', 'restoreView: 默认镜头已复位')
+  assert.match(await submit([pass(3, 2), pass(4)]), /完成/)
+  assert.deepEqual(w.state().task.checks.map(c => c.evidence.n), [1, 1, 2, 4])
+})
+
+test('标识、伪成功、同名文件和混合失败均不能证明成功，后来的失败撤销旧证据', async t => {
+  const w = workflow(t, '验证图表')
+  await w.run('plan', { ...plan, checks: [{ ...check, marker: 'chartHover' }] })
+  for (const output of ['PASS', 'chartHover: PASS', 'chartHover', 'chartHover.log 232',
+    'chartHoverExtra: 19/19', 'chartHover: 通过', 'chartHover: 0/19 [FAIL]',
+    '{"checks":[{"marker":"chartHover","status":"pass"}]}', '[PASS] chartHover: 19/19\n[FAIL] chartHover: 点位偏移',
+    '{"checks":[{"marker":"chartHover","pass":false,"detail":"0/19"}]}']) {
+    w.result('pwsh', output)
+    assert.deepEqual(w.state().task.evidence.at(-1).matches, [], output)
+  }
+  w.result('read', '{"checks":[{"marker":"chartHover","pass":true,"detail":"19/19"}]}')
+  await w.run('checkpoint', { ...done, decision: 'continue', checks: [pass(1)] })
+  const good = w.state().task.checks[0].evidence.n
+  w.result('pwsh', 'chartHover: 失败')
+  assert.equal(w.state().view.passed, 0)
+  assert.match(await w.run('checkpoint', { ...done, checks: [pass(1, good)] }), /过期/)
+})
+
+test('缺视频感知时自动转人工；硬性缺口、受支持却未查的画面和未解决反例不能降级', async t => {
+  const media = { kind: 'open', proof: 'video', requirement: '动态节奏', test: '观看完整运动' }
+  const motion = { ...check, marker: 'motionSequence', requirement: '实测动效与镜头' }
+  const unavailable = { id: 2, status: 'unable', finding: '仅有文字和截图，需人工观看' }
+  for (const decision of ['quality', 'completed', 'blocked']) {
+    const w = workflow(t, '核实动态节奏')
+    await w.step()
+    assert.match(await w.run('plan', { ...plan, checks: [motion, media] }), /不能感知 video/)
+    w.result('pwsh', 'motionSequence: 开场 2.4 秒，镜头已复位')
+    const answer = await w.run('checkpoint', { ...done, decision, checks: [pass(1), unavailable] })
+    assert.match(answer, /等待人工验收/)
+    assert.equal(w.state().task.end, 'human')
+    assert.equal(w.state().task.attempts[0].requested, decision)
+    assert.equal(w.state().view.passed, 1)
+  }
+  const hard = workflow(t, '视频质量检查')
+  await hard.run('plan', { ...plan, checks: [motion, media] })
+  await hard.run('checkpoint', { ...done, decision: 'blocked', next: '先恢复浏览器', checks: [unavailable] })
+  assert.equal(hard.state().task.end, 'blocked')
+  const supported = workflow(t, '需要看视频')
+  supported.ctx.llm.resolveModelInfo = async () => ({ inputModalities: ['text', 'video'], reasoning: { efforts: [{ id: 'max' }] } })
+  await supported.step()
+  await supported.run('plan', { ...plan, checks: [motion, media] })
+  supported.result('pwsh', 'motionSequence: 3 秒')
+  await supported.run('checkpoint', { ...done, checks: [pass(1), unavailable] })
+  assert.equal(supported.state().task.end, '')
+  const risk = workflow(t, '必须独立复核，禁止委派')
+  await risk.run('plan', { ...plan, checks: [motion, media] })
+  risk.result('pwsh', 'motionSequence: 3 秒')
+  await risk.run('checkpoint', { ...done, checks: [pass(1), unavailable] })
+  assert.equal(risk.state().task.end, 'blocked')
+})
+
+test('仅有感知项时，目录清单不能代替可供人审阅的实际成品', async t => {
+  const w = workflow(t, '听评这段音乐')
+  await w.step()
+  await w.run('plan', { ...plan, checks: [{ kind: 'open', proof: 'audio', requirement: '配乐情绪', test: '完整听评' }] })
+  const args = { ...done, decision: 'human', checks: [{ id: 1, status: 'unable', finding: '当前无法听评' }] }
+  w.result('pwsh', '目录：assets/ theme.wav 1024')
+  await w.run('checkpoint', { ...args, artifactReceipt: 1 })
+  assert.equal(w.state().task.end, '')
+  w.result('pwsh', 'filename=theme.wav\nduration=40.53')
+  await w.run('checkpoint', { ...args, artifactReceipt: 2 })
+  assert.equal(w.state().task.end, 'human')
+})
+
+test('按专业选方法，视觉盲审只给入口与原题；非创作任务不注入美术方向', async t => {
+  const w = workflow(t, '按参考图制作 3D 风格化的像素游戏界面，带动效和数据图表', [enough])
+  const response = await w.run('plan', { ...plan, complex: true })
+  for (const item of ['3D：', '2D：', '参考还原：', '界面：', '动效：', '风格：', '数据：', '游戏与模拟：', 'motionSequence']) {
+    assert.ok(response.includes(item), item)
+  }
+  w.edit('第一版')
+  w.evidence(2)
+  await w.run('checkpoint', { result: '主创预设的风格评价', decision: 'continue', checks: [pass(2, undefined, '色彩聚焦主体')] })
+  const prompt = w.calls[0].prompt[0].text
+  assert.match(prompt, /盲审.*实际画面/)
+  assert.match(prompt, /preview\.png/)
+  assert.doesNotMatch(prompt, /主创预设|色彩聚焦主体/)
+  const small = workflow(t, '只修复网页中按钮事件，不改视觉')
+  assert.doesNotMatch(await small.run('plan', plan), /美术|低成本试验|视觉重点/)
+  assert.equal(small.state().task.visual, false)
+  const cli = workflow(t, '开发批量压缩图片的命令行工具')
+  await cli.run('plan', plan)
+  assert.equal(cli.state().task.visual, false)
+  assert.match(cli.state().task.delivery, /实际命令/)
+  const poster = workflow(t, '做个复古风格的静态海报，不要动画')
+  await poster.run('plan', plan)
+  assert.equal(poster.state().task.visual, true)
+  assert.deepEqual(poster.state().task.checks.map(c => c.proof), ['tool', 'image'])
+})
+
+test('复核职责与自动裁决分开计数，主动视觉复核使用全新上下文，保护交付服务', async t => {
+  const w = workflow(t, '制作插画')
+  await w.run('plan', plan)
+  await w.run('delegate', { jobs: [{ role: 'visual', context: 'fork', label: '构图', prompt: '看实际效果' },
+    { role: 'read', context: 'fresh', label: '独立只读复核', prompt: '复查实际文件' }] })
+  assert.equal(w.calls[0].provider, 'spawn')
+  await w.run('collect')
+  assert.equal(w.state().task.counts.reviewed, 0)
+  assert.match(status(w.state()), /视觉复核 1\/1.*功能复核 1\/1.*主动委派 2/)
+  const service = workflow(t, '验证网页')
+  await service.run('plan', plan)
+  service.events.get('session/event')({ header: { id: 'main' } }, {
+    type: 'job/registered', data: { jobId: 'user-server', owner: 'main', kind: 'pwsh', toolCall: { callId: 'host' } },
+  })
+  service.evidence(1)
+  await service.run('checkpoint', { ...done, checks: [pass(1)], keepJobs: ['user-server'] })
+  assert.equal(service.state().task.end, 'completed')
+  assert.ok(service.guard({ name: 'job_kill', arguments: { job_id: 'user-server' } }))
 })

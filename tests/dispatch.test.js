@@ -7,8 +7,9 @@ import { forbidsDelegation, startTask } from '../src/task.js'
 const route = { provider: 'local', model: 'selected', reasoningEffort: 'high' }
 const parent = {
   id: 'owner', model: { current: () => route }, session: { header: { cwd: 'previous' } },
-  ctx: { workingDirectory: { get: () => process.cwd() } },
+  ctx: { get workingDirectory() { throw new Error('workingDirectory without inject') } },
 }
+const workingDirectory = { get: () => process.cwd() }
 const task = { ...startTask('在两个独立模块修复收获提示', 0), allowDelegation: true }
 const fresh = { label: '复现', role: 'read', context: 'fresh', prompt: '核查原始证据' }
 const develop = { label: '界面', role: 'develop', context: 'fork', prompt: '修复界面', files: ['ui'] }
@@ -26,7 +27,7 @@ function boundary(defaultRoute, legacy = false) {
   const changes = []
   const children = new Map()
   const ctx = {
-    llm,
+    llm, workingDirectory,
     get: () => legacy ? {} : { defaultRoute: () => defaultRoute },
     subagents: {
       capacityOf: () => ({ limit: 2, running: 0 }),
@@ -141,10 +142,10 @@ test('独立复核使用全新上下文、原标准和原始证据，不预填�
 
 test('只读任务不可编辑；开发任务只能在认领路径内使用文件工具', () => {
   let guard
-  const agent = { ...parent, ctx: { ...parent.ctx, tools: { guard(fn) { guard = fn } } } }
+  const agent = { ...parent, ctx: { tools: { guard(fn) { guard = fn } } } }
   const write = file_path => guard({ name: 'edit', arguments: { file_path } })
-  for (const spec of claimFiles(parent, [fresh, develop])) {
-    scopeChild(agent, spec)
+  for (const spec of claimFiles(process.cwd(), [fresh, develop])) {
+    scopeChild(agent, spec, workingDirectory)
     assert.equal(guard({ name: 'read' }), undefined)
     assert.ok(guard({ name: 'pwsh' }))
     assert.ok(write('ui/../backend/data.js'))

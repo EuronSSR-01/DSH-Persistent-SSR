@@ -22,7 +22,7 @@ function change(state, change) {
 }
 function run(state, name = 'measure', value = {}, type = 'text', modalities = ['text']) {
   const event = receipt(state.task, { name, callId: 'c' + state.task.serial }, {
-    isError: false, value, content: [{ type }],
+    isError: false, value, content: [{ type, text: type === 'text' ? '以同一场景测帧率：已采样' : undefined }],
   }, modalities)
   return change(state, { receipt: event })
 }
@@ -155,4 +155,63 @@ test('复杂任务不得自己批准停止；模型输出硬上限、用户中�
   assert.equal(capped.task.best.version, 'v1')
   const fork = projection.init({ id: 'other' })
   assert.equal(change(fork, { enabled: true }).enabled, false)
+})
+
+test('按真实文件变化局部失效，过程文件不影响结果，配置修改和范围未知时扩大验证', () => {
+  const actions = [
+    { kind: 'hard', proof: 'tool', test: '图表', requirement: '图表可交互', marker: 'chartHover', paths: ['src/chart.js'] },
+    { kind: 'hard', proof: 'tool', test: '定位', requirement: '告警可点', marker: 'alarmFocus', paths: ['src/alarm.js'] },
+    { ...look, paths: ['src/chart.js'] },
+  ]
+  let state = create(actions)
+  const emit = (name, args, value, text = '') => {
+    const r = receipt(state.task, { name, arguments: args, callId: 'c' + state.task.serial },
+      { value, content: [{ type: 'text', text }] }, ['text', 'image'], process.cwd())
+    state = change(state, { receipt: r })
+  }
+  emit('pwsh', {}, {}, 'chartHover: 19/19\nalarmFocus: 3/3')
+  state = run(state, 'read_image', {}, 'image', ['image'])
+  const pass = id => ({ id, status: 'pass', finding: '图表刻度可辨，读数正常' })
+  ;[state] = attempt(state, { checks: [pass(1), pass(2), pass(3)] })
+  const first = state
+  emit('write', { file_path: '过程文件/检查结果.log' }, { after: '调试数据' })
+  emit('write', { file_path: '过程文件/motion-sequence-check.cjs' }, { before: null, after: 'check("motionSequence")' })
+  assert.equal(state.view.passed, 3)
+  assert.equal(state.task.lastWrite, 0)
+  emit('edit', { file_path: 'tests/check.cjs' }, { before: 'chartHover', after: 'chartHover:new' })
+  assert.deepEqual(state.task.checks.map(c => c.status), ['pending', 'pass', 'pass'])
+  assert.throws(() => attempt(state, { checks: [{ ...pass(1), receipt: 1 }] }), /过期/)
+  state = first
+  emit('apply_patch', {}, { operations: [{ changes: [{ path: 'src/alarm.js', after: 'fix' }] }] })
+  assert.deepEqual(state.task.checks.map(c => c.status), ['pass', 'pending', 'pass'])
+  emit('pwsh', {}, {}, 'alarmFocus: 3/3')
+  ;[state] = attempt(state, { version: 'v2', checks: [pass(2)], decision: 'completed' })
+  assert.equal(state.task.end, 'completed')
+  for (const file_path of ['vite.config.js', 'unknown.js', 'src/check.js']) {
+    state = first
+    emit('edit', { file_path }, { after: 'changed' })
+    assert.equal(state.view.passed, 0)
+  }
+  state = first
+  emit('bash', { command: 'node changeApp.js' }, {})
+  assert.equal(state.view.passed, 0)
+})
+
+test('成品入口是独立硬要求；手动版本声明不能继承过期结果', () => {
+  const task = startTask('制作可直接打开的单文件 HTML 网页', 0)
+  const fixed = plan(task, { ...goal, goal: '制作单文件 HTML 页面', checks: [look] })
+  assert.equal(fixed.checks[1].delivery, true)
+  assert.match(fixed.delivery, /直接打开最终 HTML/)
+  let state = change(projection.init({ id: 'root' }), { enabled: true, task: { ...task, ...fixed } })
+  state = run(state, 'read_image', {}, 'image', ['image'])
+  const visual = { id: 1, status: 'pass', finding: '大字和标题均完整' }
+  ;[state] = attempt(state, { checks: [visual], decision: 'completed' })
+  assert.equal(state.task.end, '')
+  assert.match(state.task.next, /交付前/)
+  const entry = receipt(state.task, { name: 'pwsh', callId: 'cmd' }, {
+    content: [{ type: 'text', text: 'deliveryEntry: file:///index.html 已打开，交互响应 3/3' }],
+  }, [])
+  state = change(state, { receipt: entry })
+  const [done] = attempt(state, { decision: 'completed', checks: [{ id: 2, status: 'pass', finding: '直接启动可用' }] })
+  assert.equal(done.task.end, 'completed')
 })

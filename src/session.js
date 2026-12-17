@@ -1,3 +1,4 @@
+import { recordReceipt } from './evidence.js'
 import { savedOutput } from './candidates.js'
 
 export const PRESETS = new Set(['standard', 'ptc', 'cordis'])
@@ -58,9 +59,7 @@ export const projection = {
       const { change } = event.data
       if (change.receipt) {
         if (!active(state.task)) return state
-        const evidence = [...state.task.evidence.slice(-47), change.receipt]
-        const lastWrite = change.receipt.write && change.receipt.ok ? change.receipt.n : state.task.lastWrite
-        return update(state, { task: { ...state.task, evidence, serial: change.receipt.n, lastWrite } })
+        return update(state, { task: recordReceipt(state.task, change.receipt) })
       }
       if (change.patch) return update(state, { task: { ...state.task, ...change.patch } })
       return update(state, change)
@@ -127,13 +126,23 @@ export function interlock(service, method, read) {
   }
 }
 
+const duties = { read: '调查', explore: '探索', develop: '开发', visual: '视觉复核', verify: '功能复核', stop: '停止复核' }
+
 export function delegationStatus(task) {
   if (!task.checks.length) return '多智能体：待确认任务范围'
   const counts = task.counts
   const access = task.allowDelegation ? '允许，按需调用' : (task.restriction || '原任务计划禁止委派')
   const totals = counts ? ' · 累计委派 ' + counts.delegated + ' · 独立探索 ' + counts.explored +
     ' · 独立复核 ' + counts.reviewed : ''
-  return '多智能体：' + access + ' · 当前运行 ' + task.running + totals +
+  const assigned = task.assignments || []
+  const breakdown = Object.entries(duties).flatMap(([key, name]) => {
+    const jobs = assigned.filter(job => job.duty === key)
+    if (!jobs.length) return []
+    return [name + ' ' + jobs.filter(job => job.state === 'completed').length + '/' + jobs.length]
+  })
+  const progress = assigned.length ? '\n已完成/已启动：' + breakdown.join(' · ') +
+    '（自动 ' + assigned.filter(job => job.automatic).length + '，主动委派 ' + assigned.filter(job => !job.automatic).length + '）' : ''
+  return '多智能体：' + access + ' · 当前运行 ' + task.running + totals + progress +
     (task.reviewIssue ? '\n独立复核条件：' + task.reviewIssue : '')
 }
 
@@ -148,12 +157,15 @@ export function status(state) {
     const checks = task.checks.filter(c => c.kind === kind)
     if (checks.length) lines.push(label + '：' + checks.filter(c => c.status === 'pass').length + '/' + checks.length)
   }
+  if (task.profiles?.length) lines.push('视觉方法：' + task.profiles.join('、'))
+  if (task.draft?.checks.length) lines.push('已暂存，待补验：' + task.draft.checks.map(c => c.id).join('、'))
   if (task.selfReview) lines.push('仅自检，未经独立复核：' + task.selfReview)
   if (task.review) lines.push('独立意见：' + task.review.review.finding)
   if (task.limits) lines.push('限制：' + task.limits)
   for (const check of task.checks) {
     const label = { pass: '通过', fail: '未通过', pending: '待验证', unable: '无法验证' }[check.status]
-    const proof = check.evidence ? '（' + check.evidence.tool + ' · ' + check.evidence.call + '）' : ''
+    const proof = check.evidence ? '（#' + check.evidence.n + ' ' + check.evidence.tool +
+      (check.marker ? ' · ' + check.marker : '') + ' · ' + check.evidence.call + '）' : ''
     lines.push('• ' + check.id + ' ' + label + '：' + check.requirement +
       (check.version ? ' [' + check.version + '] ' + check.finding + proof : ''))
   }
