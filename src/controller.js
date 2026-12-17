@@ -1,13 +1,13 @@
 import { randomUUID } from 'node:crypto'
 import { active, resumable, delegationStatus, release } from './session.js'
-import { startTask, plan, evaluate, receipt, describe, mutations, suggestions, projectRestriction, EvidenceGap, candidate } from './task.js'
+import { startTask, plan, evaluate, receipt, describe, mutations, suggestions, projectRestriction, EvidenceGap, candidate, reportHint } from './task.js'
 import { remember, retain, savedOutput, checkCopy, capture, historyOf, copyPath } from './candidates.js'
 import { Delegations, blindPair, preference, reviewRequest, reviewResult, scopeChild } from './delegation.js'
 import { POLICY, registerTools } from './tools.js'
 import { candidateAdvice, visualAdvice, qualityAdvice, iterationAdvice } from './visual.js'
 import { inspectImage, timingAdvice } from './diagnostics.js'
 import { continuation, reopened, newCandidate, resumeMessage } from './continuation.js'
-import { recordsOnly, productFiles, versions, changedFiles } from './changes.js'
+import { productFiles, versions, changedFiles } from './changes.js'
 
 function notice(text) {
   return Object.freeze({
@@ -67,9 +67,23 @@ function repeatHint(record, entry, exec) {
   record.previousTest = { tool: exec.name, input, cwd: exec.arguments?.workdir, ok: entry.ok }
 }
 
-export function createController({ ctx, read, write, blocked }) {
+export function createController({ ctx, read, write: publish, blocked }) {
   const sessions = new Map()
   const children = new Map()
+  // A failed host commit isn't a failed product check. Keep the last durable
+  // state, allow ordinary work, and never approve a task with missing records.
+  function write(agent, change) {
+    try {
+      return publish(agent, change)
+    } catch (error) {
+      const record = sessions.get(agent)
+      if (!record || !read(agent).task) throw error
+      record.fault = '插件未能保存本次记录。保留已有成果，继续可独立完成的工作；勿重复提交或宣称验收通过。'
+      record.repeat = record.fault
+      if (!change.receipt) throw new Error(record.fault, { cause: error })
+      ctx.logger.error(error)
+    }
+  }
   const patch = (agent, fields) => write(agent, { patch: fields })
   const current = agent => {
     if (!sessions.has(agent)) return
@@ -81,7 +95,7 @@ export function createController({ ctx, read, write, blocked }) {
   function bind(agent) {
     if (sessions.has(agent)) return
     const record = {
-      modalities: [], timer: null, busy: false, generation: 0, errors: 0, compacted: false,
+      modalities: [], timer: null, busy: false, generation: 0, compacted: false,
       outputs: new Map(), observations: new Map(), projectRule: '', gap: null, jobs: new Set(), promptedAt: null,
     }
     record.pool = new Delegations(ctx, agent, children, running => {
@@ -125,10 +139,6 @@ export function createController({ ctx, read, write, blocked }) {
         }
         if (active(task) && !task.checks.length && mutations.has(exec.name)) return '写入前请先用 persistent_plan 固定验收标准。'
         if (task?.end && !task.closed && !closingCall(exec, record.jobs)) return describe(task)
-        if (active(task) && mutations.has(exec.name) && record.promptedAt === task.checkedAt &&
-            !task.inspected && candidate(task) && !recordsOnly(task, exec, ctx.workingDirectory.get(agent.session))) {
-          return '已有首个候选。先用 persistent_checkpoint 记录实际优缺点与证据，失败可填 fix，方向有疑问用 review，再继续修改。'
-        }
       }))
       cleanups.push(registerTools(agent, (name, args, signal) => run(agent, name, args, signal)))
       cleanups.push(agent.ctx.systemPrompt.section({
@@ -207,6 +217,7 @@ export function createController({ ctx, read, write, blocked }) {
     record.repeat = ''
     record.promptedAt = null
     patch(agent, fields)
+    record.fault = ''
     arm(agent, fields.deadline)
     return resumeMessage(read(agent).task)
   }
@@ -220,7 +231,6 @@ export function createController({ ctx, read, write, blocked }) {
     signal.throwIfAborted()
     if (agent.status !== 'idle' || state.task !== read(agent).task) throw new Error('会话进展已变化，请先查看状态。')
     record.generation++
-    record.errors = 0
     record.gap = null
     agent.steer(notice(await reopen(agent, signal)))
   }
@@ -285,25 +295,27 @@ export function createController({ ctx, read, write, blocked }) {
     if (name === 'persistent_status') {
       const changed = (args.version && args.version !== task.version) || task.lastWrite > task.checkedAt
       return JSON.stringify({
-        release, creative: task.creative, planIdea: task.planIdea, history: historyOf(task), choice: task.choice,
+        release, pluginIssue: record.fault, creative: task.creative, planIdea: task.planIdea, history: historyOf(task), choice: task.choice,
         goal: task.goal, limits: task.limits, checks: task.checks.map(check => ({
           ...check, suggestions: suggestions(task, check, changed),
         })), previous: task.inherited, evidence: task.evidence, version: task.version,
         end: task.end, reason: task.reason, delegation: delegationStatus(task), counts: task.counts,
         assignments: task.assignments, profiles: task.profiles, delivery: task.delivery, direction: task.direction,
         review: task.review, reference: task.reference, earlier: task.earlier, priorReview: task.priorReview,
-        draft: task.draft?.checks.map(c => c.id), activeJobs: [...record.jobs],
+        draft: task.draft?.checks.map(c => c.id), reportHint: reportHint(task), activeJobs: [...record.jobs],
         saved: task.snapshot || task.best?.copy ? savedOutput(task) : undefined,
         attempts: task.attempts.slice(-6), best: task.best, next: task.next, phase: task.phase,
         running: [...record.pool.jobs.keys()], capabilities: record.modalities,
       })
     }
     if (name === 'persistent_best') return savedOutput(task, args.number, args.version)
+    if (record.fault && name !== 'persistent_collect') return record.fault
     if (record.busy) throw new Error('已有状态操作在执行。请先等待结果。')
     record.busy = true
     const generation = record.generation
     const ensureCurrent = () => {
       signal.throwIfAborted()
+      if (record.fault) throw new Error(record.fault)
       if (record.generation !== generation || current(agent)?.revision !== task.revision) {
         throw new Error('任务已停止或要求已改变，旧结果不再适用。')
       }
@@ -402,7 +414,7 @@ export function createController({ ctx, read, write, blocked }) {
         const next = '待补验：' + err.message
         if (record.gap.count >= 4) {
           clearTimeout(record.timer)
-          patch(agent, { end: 'blocked', reason: '同一项连续四次缺少有效证据，未通过验收。', next })
+          patch(agent, { end: 'interrupted', reason: '反复提交相同缺口，已暂停补验。现有成果保留，尚未验收。', next })
           return describe(read(agent).task) + '\n' + next
         }
         patch(agent, { next, draft: err.draft || null })
@@ -410,7 +422,7 @@ export function createController({ ctx, read, write, blocked }) {
       }
       const { best, ...progress } = evaluation.patch
       if (choice) progress.choice = choice
-      const item = capture(task, progress, record.outputs, copy)
+      const item = capture(task, progress, record.outputs, copy, progress.inspected ? candidate(task) : null)
       const promotion = {}
       let useSnapshot
       if (best !== task.best) {
@@ -438,6 +450,10 @@ export function createController({ ctx, read, write, blocked }) {
       if (result.end) {
         clearTimeout(record.timer)
         for (const id of args.keepJobs || []) record.jobs.delete(id)
+      }
+      if (!result.end && !evaluation.review && result.phase === 'work' &&
+          ['continue', 'fix'].includes(args.decision) && !result.next && !choice) {
+        return '已记录 ' + result.version + '。继续解决当前差距，普通修改不用逐步提交。' + iterationAdvice(result, args)
       }
       return describe(result) + (result.reason ? '\n依据：' + result.reason : '') +
         (choice ? '\n同条件盲评（对照 ' + choice.against + '）：' + choice.verdict + ' · ' + choice.reason : '') +
@@ -491,7 +507,6 @@ export function createController({ ctx, read, write, blocked }) {
     if (input) {
       const intent = continuation(state.task, input)
       record.generation++
-      record.errors = 0
       record.gap = null
       await record.pool.cancel()
       signal.throwIfAborted()
@@ -515,6 +530,7 @@ export function createController({ ctx, read, write, blocked }) {
           record.outputs.clear()
         }
         write(agent, { task })
+        record.fault = ''
         arm(agent, task.deadline)
       }
     }
@@ -572,7 +588,7 @@ export function createController({ ctx, read, write, blocked }) {
         ? await inspectImage(ctx.get('attachments'), entry.imageRef, signal) : ''
       if (current(agent) !== task) return decision
       const reminder = notice(hint + direction + light + candidateAdvice(task, entry) + '已取得候选证据 #' + observed.receipt + '（核对标准 ' + observed.id +
-        '）。下次改动前用 persistent_checkpoint 提交实际表现和证据；需修复填 fix，继续填 continue，方向存疑填 review。')
+        '）。小修可直接继续；方向判断或大改前可用 persistent_checkpoint 简述优缺点，保留值得对比的版本。')
       return { ...decision, messages: [...decision.messages, reminder] }
     }
     if (hint) return { ...decision, messages: [...decision.messages, notice(hint)] }
@@ -608,6 +624,13 @@ export function createController({ ctx, read, write, blocked }) {
     record.observations.delete(exec.callId)
     const entry = receipt(task, exec, result, record.modalities, cwd, observed)
     if (child && !entry?.write) return
+    if (entry?.scope === 'product' && record.promptedAt === task.checkedAt && !task.inspected && !task.draft) {
+      const observed = candidate(task)
+      if (observed && task.artifacts?.length) {
+        const item = capture(task, { ...task, version: 'preview-' + observed.receipt }, record.outputs, null, observed)
+        if (item) write(agent, { patch: {}, candidate: item })
+      }
+    }
     if (entry?.write && (entry.ok || entry.scope) && task.artifacts?.length) {
       if (cwd && mutations.has(exec.name)) remember(record.outputs, task, cwd, result.value)
       else if (entry.scope === 'product') {
@@ -632,14 +655,8 @@ export function createController({ ctx, read, write, blocked }) {
         task.fileVersions?.[file] !== v))
       write(agent, updates && Object.keys(updates).length ? { receipt: entry, versions: updates } : { receipt: entry })
     }
-    if (exec.name.startsWith('persistent_') && exec.name !== 'persistent_status') {
-      record.errors = result.isError ? record.errors + 1 : 0
-      if (record.errors >= 4) {
-        patch(agent, { end: 'blocked', reason: '连续无法完成验证协议。请查阅工具返回的具体错误。' })
-        clearTimeout(record.timer)
-        void record.pool.cancel().catch(reportError)
-        agent.cancel({ kind: 'user' }, { keepInbox: true })
-      }
+    if (exec.name.startsWith('persistent_') && result.isError) {
+      record.repeat = record.fault || '上次请求未登记。按具体提示修正参数或补缺项，不要重复相同提交。已有作品和有效证据仍可使用。'
     }
   })
 
@@ -656,8 +673,12 @@ export function createController({ ctx, read, write, blocked }) {
       }
       return
     }
+    if (record.fault) {
+      patch(agent, { end: 'interrupted', reason: '插件记录异常，任务未验收。', next: '恢复后核对最后一次未登记的操作，再补验缺项。' })
+      return
+    }
     if (task.nudges >= 2) {
-      patch(agent, { end: 'blocked', reason: '模型未按要求提供可验证的停止依据，不能判为完成。', next: describe(task) })
+      patch(agent, { end: 'interrupted', reason: '尚未取得足够的交付依据，保留当前进度。', next: describe(task) })
       clearTimeout(record.timer)
       return
     }

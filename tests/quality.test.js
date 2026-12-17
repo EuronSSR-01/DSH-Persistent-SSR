@@ -118,6 +118,18 @@ test('有实测版本时分开报告写入、构建与产品变更；混合命�
   assert.equal(run(report).scope, 'record')
   assert.equal(run(report + "; Set-Content 'index.html' 'new'").scope, 'product')
   assert.equal(run(report, 'v2').scope, 'product')
+  const verify = `node '过程文件/verify.cjs' *> '过程文件/run.txt'; $code=$LASTEXITCODE; "EXIT=$code"; Get-Content '过程文件/run.txt' | Select-String 'PASS'`
+  assert.deepEqual(run(verify).matches, [2])
+  assert.deepEqual(run(verify).reports, ['过程文件/run.txt'])
+  assert.equal(run(verify, 'v2').scope, 'product')
+  const record = `Copy-Item '过程文件/run.txt' '过程文件/final.txt' -Force; & $py -c @'
+root=Path('过程文件')
+sheet.save(root/'motion.png')
+'@`
+  assert.equal(run(record).scope, 'record')
+  assert.equal(run(record + "; Set-Content 'index.html' 'new'").scope, 'product')
+  assert.equal(run(record + '; node src/change.js').scope, 'product')
+  assert.equal(run(record, 'v2').scope, 'product')
   assert.equal(run("node 'src/change.js'").scope, 'product')
   const build = run('npm run build')
   assert.deepEqual(build.affected, [2])

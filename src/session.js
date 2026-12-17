@@ -21,7 +21,8 @@ function view(state) {
   const checks = task?.checks || []
   return {
     enabled, label: LABELS[phase] + (task?.selfReview && SUCCESS.has(phase) ? '（仅自检）' : ''),
-    detail: task?.reason || task?.next || '',
+    detail: task?.end ? task.reason || task.next || '' : task?.next || task?.attempts.at(-1)?.result || '',
+    best: task?.best?.version || '', saved: task?.draft?.checks.length || 0,
     passed: checks.filter(item => item.status === 'pass').length, total: checks.length,
     running: task?.running || 0, resume: !closing && resumable(task),
   }
@@ -168,6 +169,7 @@ export function status(state) {
   if (!task) return lines[0]
   lines.push(view.label + ' · 检查项 ' + view.passed + '/' + view.total + ' 已通过', task.goal || task.request,
     delegationStatus(task))
+  if (!task.end && task.next) lines.push('当前重点：' + task.next)
   for (const [kind, label] of [['hard', '硬性要求'], ['open', '成果质量']]) {
     const checks = task.checks.filter(c => c.kind === kind)
     if (checks.length) lines.push(label + '：' + checks.filter(c => c.status === 'pass').length + '/' + checks.length)
@@ -207,6 +209,6 @@ export function status(state) {
   if (task.attempts.length) lines.push('尝试记录：' + task.attempts.map(a =>
     a.route + '：' + a.result + (a.learning ? '，' + a.learning : '')).join('；'))
   if (task.reason && task.reason !== task.review?.review.finding && task.reason !== task.best?.basis) lines.push('依据：' + task.reason)
-  if (task.next && !SUCCESS.has(task.end)) lines.push('下一步：' + task.next)
+  if (task.next && task.end && !SUCCESS.has(task.end)) lines.push('下一步：' + task.next)
   return lines.join('\n')
 }

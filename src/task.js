@@ -149,9 +149,9 @@ export function candidate(task) {
   if (!task.complex || task.running || task.lastWrite <= task.checkedAt) return
   for (const entry of task.evidence) {
     if (!entry.ok || entry.write || entry.n <= task.lastWrite) continue
-    const check = task.checks.find(c => task.visual
+    const check = task.checks.find(c => entry.n > since(task, c, false) && (task.visual
       ? c.kind === 'open' && supports(entry, c)
-      : entry.matches?.includes(c.id))
+      : entry.matches?.includes(c.id)))
     if (check) return { id: check.id, receipt: entry.n }
   }
 }
@@ -162,9 +162,21 @@ export function suggestions(task, check, changed) {
     .map(e => '#' + e.n + ' ' + (e.file || e.tool))
 }
 
+export function reportHint(task) {
+  const files = new Set()
+  for (const e of task.evidence) {
+    if (e.n < task.lastWrite) continue
+    for (const file of e.reports || []) files.add(file)
+    if (e.tool === 'read' && e.ok) files.delete(e.file?.replaceAll('\\', '/'))
+  }
+  if (!files.size) return ''
+  return '先核对已有报告：' + [...files].slice(-3).join('、') + '。确认对应本版后再引用，仅补缺项，不要重跑全套。'
+}
+
 function needEvidence(task, check, changed, why) {
   const options = suggestions(task, check, changed)
   const next = options.length ? '核对后填写对应 receipt：' + options.join('、')
+    : check.proof === 'tool' && reportHint(task) ? '请从本版报告核对 ' + (check.marker || check.test)
     : (check.proof === 'image' && expectedScene(check) === 'stable'
       ? '当前版本需要开场结束后的默认画面。先读取与本版对应的稳定首屏，若没有再补截，不要重跑全套测试。' : '') +
       '请在当前版本执行：' + check.test + (check.marker ? '，结果需含 ' + check.marker + ' 及实测值' : '') +
@@ -186,7 +198,10 @@ function assessItem(task, check, item, version, changed) {
   const needsProof = measured || (item.status === 'pass' && check.proof !== 'reason') ||
     (check.proof === 'image' && item.status === 'fail' && item.receipt != null)
   let evidence = item.receipt != null ? task.evidence.find(e => e.n === item.receipt) : null
-  if (item.receipt != null && !evidence) needEvidence(task, check, changed, '无此工具记录 #' + item.receipt)
+  if (item.receipt != null && !evidence) {
+    const expired = item.receipt <= since(task, check, changed)
+    needEvidence(task, check, changed, (expired ? '记录已过期 #' : '无此工具记录 #') + item.receipt)
+  }
   if (needsProof) {
     if (!evidence) {
       const options = eligible(task, check, changed)
@@ -224,6 +239,7 @@ function assess(task, args, problems) {
       [...submitted.keys(), ...carry].some(id => !task.checks.some(c => c.id === id)) ||
       [...carry].some(id => submitted.has(id))) throw new Error('请使用不重复的标准编号；变更项不能同时标记为不受影响。')
   const draft = []
+  let report = ''
   const checks = task.checks.map(check => {
     const item = submitted.get(check.id)
     const saved = task.draft?.version === args.version && task.draft.checks.find(c => c.id === check.id)
@@ -247,6 +263,7 @@ function assess(task, args, problems) {
       return assessed
     } catch (err) {
       if (!(err instanceof EvidenceGap)) throw err
+      if (check.proof === 'tool' && !eligible(task, check, changed).length) report = reportHint(task)
       problems.push(err.message)
       return check
     }
@@ -256,9 +273,13 @@ function assess(task, args, problems) {
     if (ending) for (const c of checks) {
       if (c.status === 'pending' && !submitted.has(c.id) && !carry.has(c.id)) problems.push('标准 ' + c.id + ' 仍待验证：' + c.test)
     }
+    if (report) problems.push(report)
     const error = new EvidenceGap(problems.join('\n') + (draft.length ? '\n同一候选已暂存 ' + draft.map(c => c.id).join('、') + '，只补缺口。' : ''))
-    const { version, challenge, selfReview, contrast, learning, preserve } = args
-    error.draft = { version, checks: draft, challenge, selfReview, contrast, learning, preserve }
+    // DSH rejects absent optional values encoded as explicit undefined.
+    error.draft = { version: args.version, checks: draft }
+    for (const key of ['challenge', 'selfReview', 'contrast', 'learning', 'preserve']) {
+      if (args[key] !== undefined) error.draft[key] = args[key]
+    }
     throw error
   }
   return checks
@@ -362,8 +383,16 @@ export function evaluate(task, args) {
   }
   for (const key of ['version', 'route', 'result']) requireText(args[key], key)
   const problems = []
-  if (proposed || ['reroute', 'repair_test', 'review'].includes(args.decision) || task.phase === 'challenge' || args.challenge) {
+  if (proposed || args.decision === 'repair_test' || task.phase === 'challenge' || args.challenge) {
     if (!args.challenge?.trim() && args.selfReview?.trim() && task.allowDelegation) args.challenge = args.selfReview
+    if (!args.challenge && args.version === task.version && task.lastWrite <= task.checkedAt) {
+      const prior = task.attempts.findLast(a => a.version === args.version && a.challenge && a.to >= task.lastWrite)
+      if (prior && !task.evidence.some(e => e.n > prior.to && e.affected?.length)) args.challenge = prior.challenge
+      const review = task.review
+      if (!args.challenge && review?.version === args.version && review.revision === task.revision &&
+          review.serial >= task.lastWrite && review.review.verdict === 'sufficient' &&
+          !task.evidence.some(e => e.n > review.serial && e.affected?.length)) args.challenge = review.review.finding
+    }
     if (!args.challenge?.trim()) problems.push('请用 challenge 写出已实际核查的遗漏或反例；不需要重复执行测试。')
   }
   const checks = assess(task, args, problems)
@@ -374,12 +403,6 @@ export function evaluate(task, args) {
     if (!args.next?.trim()) args.next = '请人工审阅：' + checks.filter(c => c.status === 'unable').map(c => c.requirement).join('；')
   }
   const observed = candidate(task)
-  if (observed && !task.inspected && ['continue', 'fix'].includes(args.decision) &&
-      !checks.some(c => (!task.visual || c.kind === 'open') && c.evidence?.n > task.lastWrite &&
-        c.evidence.ok && supports(c.evidence, c))) {
-    throw new EvidenceGap('请先评估当前候选，核对标准 ' + observed.id + ' 和证据 #' + observed.receipt +
-      '，在 checks 中提交具体表现。发现问题可标 fail。')
-  }
   const tested = task.evidence.some(e => !e.write && e.n > task.checkedAt && (e.matches?.length || e.media.length || !e.ok))
   const learning = args.learning?.trim() || ''
   if (args.contrast) requireText(args.contrast.reason, '对照依据')
@@ -460,6 +483,10 @@ export function evaluate(task, args) {
     return { patch: { ...patch, end: args.decision } }
   }
   if (missing) patch.next = missing + ' ' + patch.next
+  if (missing && checks.some(c => c.proof === 'tool' && c.status === 'pending')) {
+    const hint = reportHint(task)
+    if (hint) patch.next += ' ' + hint
+  }
   if (task.delivery && proposed && checks.some(c => c.delivery && c.status !== 'pass')) {
     patch.next += ' 交付前：' + task.delivery
   }
@@ -472,7 +499,7 @@ export function evaluate(task, args) {
     return { patch }
   }
   const firstCandidate = task.complex && ['continue', 'fix'].includes(args.decision) && !task.inspected &&
-    checks.some(c => (!task.visual || c.kind === 'open') && c.evidence?.ok && !c.evidence.write && supports(c.evidence, c))
+    (observed || checks.some(c => (!task.visual || c.kind === 'open') && c.evidence?.ok && !c.evidence.write && supports(c.evidence, c)))
   if (args.decision === 'review' || firstCandidate) {
     patch.inspected = true
     if (task.allowDelegation) return { patch: { ...patch, phase: 'review' }, review: 'inspect' }

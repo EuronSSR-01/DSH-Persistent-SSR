@@ -1,6 +1,6 @@
 {
   "name": "dsh-persistent-ssr",
-  "version": "0.1.6",
+  "version": "0.1.7",
   "description": "为 DeepSeek Harness 提供持续执行、证据验收、方向纠偏与按需多智能体协作。",
   "license": "MIT",
   "author": "EuronSSR-01",

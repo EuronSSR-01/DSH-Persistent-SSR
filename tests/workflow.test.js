@@ -21,7 +21,7 @@ function workflow(t, request, reviews = []) {
   const signal = new AbortController().signal
   let guard
   const agent = {
-    id: 'main', session: {}, model: { current: () => ({ provider: 'offline', model: 'fixture' }) },
+    id: 'main', session: {}, inbox: { nextStep: [], nextTurn: [] }, model: { current: () => ({ provider: 'offline', model: 'fixture' }) },
     ctx: {
       systemPrompt: { section: () => noop },
       tools: {
@@ -46,6 +46,11 @@ function workflow(t, request, reviews = []) {
   }
   let state = projection.init({ id: agent.id })
   function write(_, change) {
+    if (write.rejectNext) {
+      write.rejectNext = false
+      throw new Error('host declined the record')
+    }
+    assert.deepEqual(JSON.parse(JSON.stringify(change)), change, '状态记录必须能无损保存到 DSH')
     state = projection.apply(state, { type: EVENT, ignorable: true, data: { id: agent.id, change: structuredClone(change) } })
   }
   const controller = createController({ ctx, read: () => state, write, blocked: () => '' })
@@ -54,6 +59,7 @@ function workflow(t, request, reviews = []) {
   t.after(() => controller.dispose())
   return {
     calls, ctx, events, agent, signal, guard, state: () => state,
+    rejectNextRecord: () => { write.rejectNext = true },
     run: (name, args = {}) => tools.get('persistent_' + name).execute(args, { agent, signal }),
     finish(kind = 'error') {
       state = projection.apply(state, { type: 'turn/end', data: { reason: { kind } } })
@@ -187,7 +193,8 @@ test('独立探索单独计数；普通补验不会伪造通过或因无限原�
   assert.deepEqual(w.state().task.counts, { delegated: 1, explored: 1, reviewed: 0 })
   const bad = { ...done, checks: [pass(1, 46)] }
   for (let i = 0; i < 3; i++) assert.match(await w.run('checkpoint', bad), /待补验/)
-  assert.match(await w.run('checkpoint', bad), /受阻/)
+  assert.match(await w.run('checkpoint', bad), /等待确认恢复/)
+  assert.equal(w.state().task.end, 'interrupted')
   assert.equal(w.state().view.passed, 0)
   assert.ok(w.guard({ name: 'write' }))
   assert.equal(w.guard({ name: 'todo_write' }), undefined)
@@ -231,7 +238,7 @@ test('目录清单和图片不能证明交互；逐项验收同一份报告，�
   assert.match(await finish(5, 5), /完成/)
 })
 
-test('电厂只报硬性要求也补视觉标准；首个可用版本提醒一次，修改前复核，换版不能跳过比较', async t => {
+test('电厂只报硬性要求也补视觉标准；首个可用版本提醒一次，不拦截编辑，保留早期复核，换版不能跳过比较', async t => {
   const w = workflow(t, '请一次性实现一个完整、可运行的「福州智慧电厂」前端运行大屏。', [enough, enough])
   await w.run('plan', { ...plan, complex: true })
   assert.equal(w.state().task.checks[1].kind, 'open')
@@ -241,8 +248,7 @@ test('电厂只报硬性要求也补视觉标准；首个可用版本提醒一�
   w.evidence(3)
   assert.match((await w.step()).messages[0].content[0].text, /首版.*#3/)
   assert.deepEqual((await w.step()).messages, [])
-  assert.match(w.guard({ name: 'apply_patch' }), /persistent_checkpoint/)
-  assert.match(await w.run('checkpoint', { decision: 'continue', result: '继续' }), /请先评估当前候选/)
+  assert.equal(w.guard({ name: 'apply_patch' }), undefined)
   await w.run('checkpoint', { decision: 'fix', version: 'first', result: '细节有提升空间',
     checks: [pass(1, 3), pass(2, 3, '机组可辨，但灯光较亮')] })
   assert.equal(w.calls.length, 1)
@@ -505,7 +511,7 @@ test('过程目录验证与索引不重置检测；脚本或外部改动已追�
   assert.deepEqual(w.state().task.checks.map(c => c.status), ['pending', 'pending'])
 })
 
-test('首稿允许单独整理记录，不允许混入产品变更；交付阶段仍可验入口，终态禁止继续执行命令', async t => {
+test('首稿整理记录无需打卡，实际改动仍按影响失效；交付阶段仍可验入口，终态禁止继续执行命令', async t => {
   const w = workflow(t, '交付 3D 网页，禁止委派')
   await w.run('plan', { ...plan, complex: true, checks: [
     { ...check, requirement: '图表取值', test: '悬停', marker: 'chartHover', delivery: true },
@@ -520,7 +526,7 @@ test('首稿允许单独整理记录，不允许混入产品变更；交付阶�
   const patch = input => w.guard({ name: 'apply_patch', arguments: { input } })
   const index = '*** Update File: 过程文件/验收索引.md'
   assert.equal(patch(index), undefined)
-  assert.ok(patch(index + '\n*** Update File: src/main.js'))
+  assert.equal(patch(index + '\n*** Update File: src/main.js'), undefined)
   w.result('pwsh', 'chartHover: 19/19')
   assert.match(await w.run('checkpoint', { ...done, checks: [pass(1), pass(3, 2, '前景轮廓清晰')] }), /交付检查/)
   assert.equal(w.guard({ name: 'pwsh' }), undefined)
@@ -678,4 +684,81 @@ test('验证工具经实际文件版本比对，不因输出处理重置画面�
   await run('node 过程文件/check.js', 'edit')
   assert.equal(w.state().task.checks[0].status, 'pending')
   assert.equal(w.state().task.evidence.at(-1).scope, 'product')
+})
+
+test('轻量进度能触发真实的首稿检查流程，未提交的判断不能算通过；直接改稿前保留可恢复文本', async t => {
+  const w = workflow(t, '制作展品画面', [enough])
+  await w.run('plan', { ...visualPlan, complex: true })
+  w.edit('首稿')
+  w.evidence(2)
+  await w.step()
+  assert.equal(w.guard({ name: 'edit' }), undefined)
+  w.edit('修正稿')
+  assert.equal(await w.run('best', { version: 'preview-2', number: 1 }), '首稿')
+  w.evidence(4)
+  await w.run('checkpoint', { decision: 'fix', result: '背景过亮，调整主光' })
+  assert.equal(w.calls.length, 1)
+  assert.equal(w.state().task.best, null)
+  assert.equal(w.state().view.passed, 0)
+  assert.equal(await w.run('best', { version: 'v1', number: 1 }), '修正稿')
+})
+
+test('缺证时只保存有值的字段；重复插件参数错误不冒充用户停止，补完可交付', async t => {
+  const w = workflow(t, '核对交互')
+  await w.run('plan', plan)
+  const pending = { result: '等待报告', decision: 'completed', checks: [pass(1)] }
+  assert.match(await w.run('checkpoint', pending), /challenge/)
+  assert.deepEqual(Object.keys(w.state().task.draft).sort(), ['challenge', 'checks', 'version'])
+  for (let i = 0; i < 4; i++) {
+    w.events.get('tools/result')({ agent: w.agent, name: 'persistent_checkpoint', signal: w.signal }, { isError: true })
+  }
+  assert.equal(w.state().task.end, '')
+  w.evidence(1)
+  await w.run('checkpoint', { ...done, checks: [pass(1)] })
+  assert.equal(w.state().task.end, 'completed')
+})
+
+test('宿主拒写时保留上一份证据，允许普通工作，停止时单独报告插件故障', async t => {
+  const w = workflow(t, '核对入口')
+  await w.run('plan', plan)
+  w.evidence(1)
+  w.rejectNextRecord()
+  await assert.rejects(w.run('checkpoint', { ...done, checks: [pass(1)] }), /插件未能保存/)
+  assert.equal(w.guard({ name: 'edit' }), undefined)
+  assert.match(await w.run('checkpoint', done), /勿重复提交/)
+  assert.equal(w.state().task.evidence[0].n, 1)
+  await w.events.get('agent/turn-stopping')({ agent: w.agent, signal: w.signal })
+  assert.equal(w.state().task.end, 'interrupted')
+  assert.match(w.state().task.reason, /插件记录异常/)
+  assert.equal(w.state().view.passed, 0)
+})
+
+test('长任务保留本版相关实测，旧的无关记录可淘汰；真正的后续失败仍撤销通过', async t => {
+  const w = workflow(t, '核查入口')
+  await w.run('plan', plan)
+  w.result('pwsh', '打开入口：HTTP 200')
+  for (let n = 0; n < 60; n++) w.result('list', 'file')
+  assert.ok(w.state().task.evidence.length < 55)
+  await w.run('checkpoint', { ...done, decision: 'continue', checks: [pass(1)] })
+  for (let n = 0; n < 60; n++) w.result('list', 'file')
+  assert.ok(w.state().task.evidence.some(e => e.n === 1))
+  assert.equal(w.state().view.passed, 1)
+  w.result('pwsh', '打开入口：失败')
+  assert.equal(w.state().view.passed, 0)
+  assert.match(await w.run('checkpoint', { ...done, checks: [pass(1, 1)] }), /过期/)
+})
+
+test('按已出现的本地报告路径补验，同一候选复用实际反例检查而不重复要字段', async t => {
+  const w = workflow(t, '核对交互')
+  await w.run('plan', { ...plan, checks: [{ ...check, marker: 'chartHover' }] })
+  w.result('pwsh', 'verify exit 0', { exitCode: 0 }, { command: "node '过程文件/verify.cjs' > '过程文件/results.txt'" })
+  const missing = await w.run('checkpoint', { ...done, checks: [pass(1)] })
+  assert.match(missing, /已有报告.*results.txt/)
+  assert.equal(w.state().view.passed, 0)
+  w.result('read', 'PASS [chartHover] all 19 points visible', {}, { file_path: '过程文件/results.txt' })
+  await w.run('checkpoint', { decision: 'continue', result: '已复查小屏', checks: [pass(1)] })
+  assert.equal(w.state().view.passed, 1)
+  await w.run('checkpoint', { result: '已核对', decision: 'completed' })
+  assert.equal(w.state().task.end, 'completed')
+  assert.equal(w.state().task.attempts.at(-1).challenge, done.challenge)
 })

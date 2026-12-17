@@ -1,6 +1,6 @@
 import { timingReport } from './diagnostics.js'
 import { conflict, imageDetails } from './scenes.js'
-import { impact, shellImpact } from './changes.js'
+import { impact, reportPaths, shellImpact } from './changes.js'
 
 export const mutations = new Set(['write', 'edit', 'apply_patch', 'notebook_edit'])
 const internal = /^(?:persistent_|subagent(?:_|$)|.*_goal$|ralph$|run_code$|.*_plan$|send_message$|wait(?:_agent)?$|sleep$|ask_user|todo_write$|list_agents$|list_subagent_models$)/u
@@ -32,8 +32,9 @@ function reportLines(text) {
 function testResult(line, key) {
   const pos = line.indexOf(key)
   if (pos < 0) return
-  const before = line.slice(0, pos)
-  const tail = line.slice(pos + key.length)
+  const bracketed = line[pos - 1] === '[' && line[pos + key.length] === ']'
+  const before = line.slice(0, bracketed ? pos - 1 : pos)
+  const tail = line.slice(pos + key.length + Number(bracketed))
   if (/[\w/\\.-]$/u.test(before) || /^(?:[\w/\\-]|\.[a-z0-9])/u.test(tail)) return
   const after = tail.replace(/^["']?\s*[:=：,\s-]*/u, '').trim()
   if (/\[(?:fail(?:ed)?|error)\]/iu.test(line) || failed.test(before.trimEnd().split(/\s+/u).at(-1) || '') ||
@@ -106,6 +107,11 @@ export function receipt(task, exec, result, modalities, cwd, observed) {
   const write = native || !!shell
   const entry = { n: task.serial + 1, call: exec.callId, tool: exec.name, ok, media, write }
   if (typeof file === 'string') entry.file = file
+  if (ok && ['pwsh', 'bash'].includes(exec.name)) {
+    const output = (result.content || []).filter(b => b.type === 'text').map(b => b.text).join('\n')
+    const reports = reportPaths(exec, cwd, output)
+    if (reports.length) entry.reports = reports
+  }
   if (media.includes('image')) {
     const ref = result.content.find(b => b.type === 'image')?.attachment
     Object.assign(entry, imageDetails(file, value?.image, ref))
@@ -131,8 +137,30 @@ export function pending(check) {
   return { ...criterion, status: 'pending' }
 }
 
+// Keep the recent window plus the actual proof and latest useful observation
+// per criterion. A long run of unrelated commands must not evict a result.
+function trimEvidence(task) {
+  const rows = task.evidence
+  if (rows.length <= 48) return rows
+  const keep = new Set(task.draft?.checks.map(c => c.evidence?.n))
+  for (const check of task.checks) {
+    keep.add(check.evidence?.n)
+    const cutoff = since(task, check, false)
+    keep.add(cutoff)
+    if (check.proof !== 'reason') {
+      const latest = rows.findLast(e => e.n > cutoff && e.ok && !e.write && supports(e, check))
+      if (latest) keep.add(latest.n)
+    }
+  }
+  const latestReport = rows.findLast(e => e.reports?.length && e.n >= task.lastWrite)
+  if (latestReport) keep.add(latestReport.n)
+  const failure = rows.findLast(e => !e.ok && !e.write && e.n > (task.validationGap ?? task.lastWrite))
+  if (failure) keep.add(failure.n)
+  return rows.filter((e, index) => index >= rows.length - 48 || keep.has(e.n))
+}
+
 export function recordReceipt(task, entry) {
-  const evidence = [...task.evidence.slice(-47), entry]
+  const evidence = [...task.evidence, entry]
   const product = entry.write && (entry.scope === 'product' || (!entry.scope && entry.ok))
   const affected = entry.affected ?? (product ? task.checks.map(c => c.id) : [])
   const next = { ...task, evidence, serial: entry.n }
@@ -151,6 +179,7 @@ export function recordReceipt(task, entry) {
       next.draft = checks.length ? { version: next.draft.version, checks } : null
     }
   }
+  next.evidence = trimEvidence(next)
   return next
 }
 

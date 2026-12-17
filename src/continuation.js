@@ -44,11 +44,14 @@ export function newCandidate(task, input) {
 }
 
 export function resumeMessage(task) {
-  const gaps = task.checks.filter(c => c.status !== 'pass').map(c => c.id + '. ' + c.requirement)
+  const saved = task.draft?.checks.filter(c => c.status === 'pass').map(c => c.id) || []
+  const gaps = task.checks.filter(c => c.status !== 'pass' && !saved.includes(c.id)).map(c => c.id + '. ' + c.requirement)
   const last = task.attempts.at(-1)
   return [
     '恢复原任务，先核对现场和已执行的操作。不得重做已完成的委派、重复产生外部副作用或重跑无关验证。',
     task.goal || task.request, task.limits,
+    '优先读取当前版本已有的测试报告和成品截图。旧编号失效只补对应结果，不重做作品。',
+    saved.length && '已暂存，无需重交：' + saved.join('、'),
     task.checks.length && '标准已保留，不要重新立项。待核对：' + (gaps.join('；') || '最终交付条件'),
     task.best && '最佳候选：' + task.best.version, last?.learning, task.review?.review.finding,
     task.next, '如在宿主外改动了未跟踪文件，先确认影响；必要时用 persistent_status 查看原标准、证据和已回收意见。',

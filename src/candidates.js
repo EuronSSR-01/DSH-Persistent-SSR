@@ -65,13 +65,20 @@ export async function checkCopy(fs, cwd, copy, signal) {
 
 // Archive observations independently of a reviewer's acceptance. A failed
 // prototype can still contain the best composition or a useful counterexample.
-export function capture(task, progress, cache, copy) {
+export function capture(task, progress, cache, copy, observed) {
   if (!task.visual || task.limited) return
   const checks = progress.checks.filter(c => c.kind === 'open' && c.proof === 'image' &&
     ['pass', 'fail'].includes(c.status) && c.evidence?.ok && !c.evidence.write &&
     c.evidence.n > Math.max(task.checkedAt, since(task, c, false)) && supports(c.evidence, c))
+  // A lightweight progress report can keep an observed draft without
+  // implying that its design or behavior passed any acceptance check.
+  if (!checks.length && observed) {
+    const check = task.checks.find(c => c.id === observed.id)
+    const evidence = task.evidence.find(e => e.n === observed.receipt)
+    if (check?.proof === 'image' && evidence) checks.push({ ...check, status: 'pending', evidence })
+  }
   if (!checks.length) return
-  const attempt = progress.attempts.at(-1)
+  const attempt = progress.attempts.at(-1) || { route: task.goal }
   return {
     version: progress.version, serial: task.serial, route: attempt.route, checks,
     strength: attempt.preserve || checks.find(c => c.status === 'pass')?.finding || '',

@@ -36,7 +36,7 @@ const definitions = {
     parameters: object({ number: int, version: str }, []),
   },
   persistent_checkpoint: {
-    description: '提交变化项，未变版本和路线可省略。checks 写 id、status、finding；唯一有效证据自动匹配，多条时指定 receipt；量化填 observed。按返回提示只补缺口，已暂存项和质疑无需重交。preserve 写下一版必须保留的具体优点。仅未受影响的旧项可用 unchanged。contrast 对比最佳版并说明依据。局部得失用 mixed，无法可靠择优用 uncertain；持平且更简洁稳定时填 simpler:true。关键方向用 review；复核、纠偏或结束时填 challenge。禁止委派时 selfReview 写反例复查过程。仅剩无法感知的质量项且无其他实测时，artifactReceipt 指向媒体或含文件名与时长、尺寸的探测记录。交付前需要查入口、整理记录时先用 handoff。多文件或二进制另存至授权工作区后可用 copy 标注可恢复的相对路径。用户使用中的本任务服务用 keepJobs 标明作业 ID。以返回状态为准。',
+    description: '普通进展只需 result 和 decision（continue/fix/reroute）。验收时仅提交变化项，checks 写 id、status、finding；唯一有效证据自动匹配，多条时指定 receipt；量化填 observed。按返回提示只补缺口，已暂存项和质疑无需重交。preserve 写下一版必须保留的具体优点。仅未受影响的旧项可用 unchanged。contrast 对比最佳版并说明依据。局部得失用 mixed，无法可靠择优用 uncertain；持平且更简洁稳定时填 simpler:true。关键方向用 review。结束前若本版还没有反例检查，用 challenge 说明核查结果。禁止委派时 selfReview 写反例复查过程。仅剩无法感知的质量项且无其他实测时，artifactReceipt 指向媒体或含文件名与时长、尺寸的探测记录。交付前需要查入口、整理记录时先用 handoff。多文件或二进制另存至授权工作区后可用 copy 标注可恢复的相对路径。用户使用中的本任务服务用 keepJobs 标明作业 ID。以返回状态为准。',
     parameters: object({
       preserve: str, keepJobs: array(str), copy: str, version: str, route: str, hypothesis: str, action: str, result: str, challenge: str,
       checks: array(finding), unchanged: array(int), counterexample: int, artifactReceipt: int, learning: str, next: str,
@@ -126,7 +126,7 @@ export const POLICY = [
   '功能用真实路径和失败样本。命令和报告应输出逐项测试名（marker）和实测结果，不得只打印标签、列文件或用一张截图证明交互。persistent_status 的 matches 是可核对的标准编号。质量用 open 写出具体表现，看设计主体、听音频、看动画运动；规格和抽帧不代替感官检查，缺能力标 unable。研究看来源反例，文案看受众与表达，数据看原始口径与推断。',
   '先快速验证方向；局部修改只复验相关路径。交付前用 handoff 核对最终入口、服务与记录；已核对齐全可直接提交停止决定。交付内容改变需复验。避免重复全量测试。测试脚本故障先隔离故障；验证脚本和过程文件与产品分开放。交付服务不可作为临时作业关闭。',
   '默认按需 persistent_delegate，禁止时不派工；暂时独做不等于项目禁止。分开写入范围，persistent_collect 后亲查。不要打开 Team。',
-  '首个可用候选、大改前、受挫和结束时用 persistent_checkpoint。必要时 persistent_status 核对证据。对照原要求和最佳版，退步则用 persistent_best 找回已留存文本，其他成品保留不同输出路径。恢复前核对用户修改，禁止覆盖。',
-  '实现问题 fix；验证错了 repair_test，用已知坏样本验证检测力；方向被推翻 reroute；持续改善 continue，不要按失败总数放弃。停止须质疑遗漏和是否还有区分性实验。',
+  '普通修改不必打卡。首稿、大改前或发现方向问题时按需用 persistent_checkpoint 简述结果和下一步；交付时核对原始要求和实际成品。已有报告优先读取，验收缺什么补什么，不为整理记录另造工具。退步则用 persistent_best 找回已留存文本，恢复前另存比对，勿覆盖用户修改。',
+  '实现问题 fix；验证错了 repair_test，用已知坏样本验证检测力；方向被推翻 reroute；持续改善 continue，不要按失败总数放弃。优先解决最大差距。已有反例、修复复验、方案取舍可直接复用；没有具体改进收益就收尾。',
   'completed 全部通过；quality 硬要求通过且开放目标只有偏好差异；human 仅剩无法感知的开放质量项，留下可审阅入口；blocked 缺明确条件（列出恢复条件）；exhausted 多条路线均已验证仍无有效路径。后面三种不是成功。以实际裁决为准，停止后直接交付，勿再跑命令。用户改变要求以最新为准；被要求暂停时不得自行恢复。',
 ].join('\n')

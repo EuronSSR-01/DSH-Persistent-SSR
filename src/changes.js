@@ -23,7 +23,7 @@ export function impact(task, exec, value, cwd) {
       return base && (file === base || file.startsWith(base + '/'))
     }))
     const product = task.artifacts?.some(p => relative(cwd, p) === file)
-    const processFile = processDir.test(file)
+    const processFile = processDir.test(file) && !/(?:^|\/)(?:src|source|app|build)[/._-]/iu.test(file)
     const script = /(?:^|\/)(?:tests?|__tests__|specs?|验证)\/|(?:^|[./_-])(?:test|spec|probe|verify|check)(?:[._-]|$)/iu.test(file)
     if (recordFile(task, file, cwd)) {
       for (const c of task.checks) {
@@ -72,15 +72,18 @@ function recordFile(task, file, cwd) {
   })
 }
 
-// Check every target before allowing bookkeeping through the candidate gate.
-// The authoritative write set always comes from the native tool result.
-export function recordsOnly(task, exec, cwd) {
-  const args = exec.arguments
-  if (exec.name === 'apply_patch') {
-    const paths = [...(args?.input || '').matchAll(/^\*\*\* (?:Add File|Update File|Delete File|Move to): (.+)$/gmu)]
-    return paths.length > 0 && paths.every(m => recordFile(task, relative(cwd, m[1].trim()), cwd))
+// Hints only. The model must read the actual report through a permitted tool.
+export function reportPaths(exec, cwd, output) {
+  const files = new Set()
+  const { command = '', workdir = '.' } = exec.arguments || {}
+  function add(name) {
+    if (!name || /[$*?]/u.test(name)) return
+    const file = relative(cwd, path.isAbsolute(name) ? name : path.join(workdir, name))
+    if (local(file) && processDir.test(file) && /\.(?:log|txt|json|csv)$/iu.test(file)) files.add(file)
   }
-  return recordFile(task, relative(cwd, args?.file_path), cwd)
+  for (const m of command.matchAll(/(?:>|(?:Get-Content|cat)\s+(?:-LiteralPath\s+)?|Path\(r?)\s*(?:'([^']+)'|"([^"]+)"|([^\s;&|)]+))/giu)) add(m[1] || m[2] || m[3])
+  for (const m of output.matchAll(/(?:报告|report|saved|written|output)["'\s:=：]+([^\r\n"',;]+?\.(?:log|txt|json|csv))\b/giu)) add(m[1])
+  return [...files].slice(-3)
 }
 
 export function productFiles(task, exec, value, cwd) {
@@ -116,6 +119,8 @@ function shellEdit(task, exec, cwd, measured) {
     const text = part.trim().replace(/\s*\|\s*(?:Out-Null|Select-Object\s+-(?:Last|First)\s+\d+)\s*$/iu, '').trim()
     if (!interpreter.test(text)) {
       if (/^(?:&\s*)?\S+\.(?:ps1|cmd|bat|sh|exe)(?:\s|$)/iu.test(text)) return true
+      // A quoted progress/exit message is output, not another command.
+      if (/^(?:'[^']*'|"[^"\x60()]*")$/u.test(text)) continue
       if (validation && text && !/^(?:\$\w+\s*=\s*\$LASTEXITCODE$|Get-Content\b|Select-String\b|Write-Output\b|cat\b|tail\b|head\b|echo\b|exit\b)/iu.test(text)) return true
       continue
     }
@@ -140,14 +145,20 @@ function auxiliaryWrite(task, exec, cwd) {
   const { workdir = '.', command = '' } = exec.arguments || {}
   const resolve = name => relative(cwd, path.resolve(cwd, workdir, name))
   const files = []
-  const dirs = new Map()
   const roots = new Map()
   for (const m of command.matchAll(/\b(\w+)\s*=\s*Path\(['"]([^'"]+)['"]\)/gu)) roots.set(m[1], resolve(m[2]))
+  const dirs = new Map([...roots].filter(([, dir]) => processDir.test(dir)))
   for (const m of command.matchAll(/\b(\w+)\s*=\s*(\w+)\s*\/\s*['"]([^'"]+)['"]/gu)) {
     if (roots.has(m[2]) && processDir.test(m[3])) dirs.set(m[1], path.join(roots.get(m[2]), m[3]))
   }
   let rest = command.replace(/\b(?:Set-Content|Out-File)\s+(?:-(?:Encoding|LiteralPath|FilePath|Path)\s+(?:utf\w+\s+)?)?['"]([^'"]+)['"]|(?:\w+\.)?writeFile(?:Sync)?\(\s*['"]([^'"]+)['"]/giu,
     (_, ps, js) => { files.push(resolve(ps || js)); return '' })
+  rest = rest.replace(/\bCopy-Item\s+(?:-LiteralPath\s+)?['"]([^'"]+)['"]\s+(?:-Destination\s+)?['"]([^'"]+)['"]/giu,
+    (whole, source, destination) => {
+      if (!recordFile(task, resolve(source), cwd) || !recordFile(task, resolve(destination), cwd)) return whole
+      files.push(resolve(destination))
+      return ''
+    })
   rest = rest.replace(/\((\w+)\s*\/\s*['"]([^'"]+)['"]\)\.write_(?:text|bytes)\b|\.save\((\w+)\s*\/\s*['"]([^'"]+)['"]/gu,
     (whole, d1, p1, d2, p2) => {
       const dir = dirs.get(d1 || d2)
@@ -171,7 +182,14 @@ function auxiliaryWrite(task, exec, cwd) {
       const names = values.split(',').map(v => /:\s*['"]([^'"]+)['"]\s*$/u.exec(v)?.[1] || '')
       return collect(dir, names) ? '' : whole
     })
-  if (!files.length || explicitWrite.test(rest) || /\b(?:open\([^\n)]*,\s*['"][wax+]|rename|replaceSync|rmtree|writeFile|save\(|copyfile\()|(?:^|\s)>{1,2}(?!&)/imu.test(rest)) return
+  if (!files.length) return
+  // Check separate script invocations, not the inline script that wrote the record.
+  for (const part of rest.split(/;|&&|\|\||\r?\n/u)) {
+    const script = part.trim()
+    if (!interpreter.test(script) || script.replace(interpreter, '').startsWith('-')) continue
+    if (shellEdit(task, { ...exec, arguments: { workdir, command: script } }, cwd, true)) return
+  }
+  if (explicitWrite.test(rest) || /\b(?:open\([^\n)]*,\s*['"][wax+]|rename|replaceSync|rmtree|writeFile|save\(|copyfile\()|(?:^|\s)>{1,2}(?!&)/imu.test(rest)) return
   if (files.some(file => !local(file) || !processDir.test(file) ||
       !(recordFile(task, file, cwd) || /\.(?:[cm]?[jt]s|py|ps1|sh)$/iu.test(file)))) return
   const changes = files.map(path => ({ path, after: command }))
@@ -210,7 +228,7 @@ export async function versions(fs, cwd, names, signal) {
       const target = await fs.resolve(file, { cwd, signal })
       if (!fs.contains(root, target)) return [file, null]
       const info = await fs.stat(target, signal)
-      return [file, info?.type === 'file' ? info.version : null]
+      return [file, info?.type === 'file' ? info.version ?? null : null]
     } catch (error) {
       signal.throwIfAborted()
       if (!error.code?.startsWith('FS_')) throw error

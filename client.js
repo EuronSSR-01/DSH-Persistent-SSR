@@ -91,9 +91,13 @@ window.__ModuleLoader__.load({
       return h('div', { className: 'dsp-dock' },
         h('span', { className: 'dsp-mark' }, 'DSH Persistent SSR'),
         h('span', { className: 'dsp-fill', role: 'status', title: error || state.detail },
-          error || state.label, state.total ? ' · 检查项 ' + state.passed + '/' + state.total + ' 已通过' : '',
-          state.running ? ' · ' + state.running + ' 项委派中' : '',
-          state.resume && state.detail && !error ? ' · ' + state.detail : ''),
+          error || [state.label,
+            state.running && state.running + ' 项委派中',
+            state.passed && '已验证 ' + state.passed + '/' + state.total,
+            state.saved && '暂存 ' + state.saved + ' 项',
+            state.best && '最佳 ' + state.best,
+            state.detail,
+          ].filter(Boolean).join(' · ')),
         state.resume && h('button', {
           className: 'dsp-action', disabled: pending, type: 'button', onClick: () => run('resume'),
         }, '继续任务'))
