@@ -333,6 +333,49 @@ test('一份报告自动关联多项，歧义和缺口一起反馈，补交时�
   assert.deepEqual(w.state().task.checks.map(c => c.evidence.n), [1, 1, 2, 4])
 })
 
+test('补测脚本引用已验项目不撤销证据；修改原检查或得到真实失败只撤销对应项', async t => {
+  const w = workflow(t, '检查两项交互和入口')
+  await w.run('plan', { ...plan, checks: [
+    { ...check, marker: 'chartHover' }, { ...check, marker: 'alarmFocus' }, { ...check, delivery: true, marker: 'buildAndLaunch' },
+  ] })
+  w.result('pwsh', 'chartHover: 19/19\nalarmFocus: 3/3')
+  const missing = await w.run('checkpoint', { ...done, checks: [pass(1), pass(2), pass(3)] })
+  assert.match(missing, /实际入口记录/)
+  const path = '过程文件/extra.cjs'
+  w.result('write', '', { path, operation: 'create', after: 'chartHover(); alarmFocus();' })
+  assert.deepEqual(w.state().task.draft.checks.map(c => c.id), [1, 2])
+  w.result('edit', '', { path, before: 'chartHover()', after: 'chartHover(19)' })
+  assert.deepEqual(w.state().task.draft.checks.map(c => c.id), [2])
+  w.result('pwsh', 'alarmFocus: 2/3 [FAIL]')
+  assert.equal(w.state().task.draft, null)
+  assert.match(await w.run('checkpoint', { ...done, checks: [pass(2, 4)] }), /本项验证失败/)
+})
+
+test('同一项补验不因编号或脚本增加而重计，真实改动或取得有效结果仍可继续', async t => {
+  const w = workflow(t, '验证实际入口')
+  await w.run('plan', { ...plan, checks: [check, { ...check, marker: 'buildAndLaunch', delivery: true }] })
+  const submit = () => w.run('checkpoint', { ...done, checks: [pass(2, w.state().task.serial)] })
+  for (let i = 0; i < 3; i++) {
+    w.result('pwsh', 'buildAndLaunch: build ok')
+    await submit()
+  }
+  w.edit('修复入口')
+  w.result('pwsh', '打开入口：HTTP 200')
+  await w.run('checkpoint', { ...done, checks: [pass(1), pass(2)] })
+  for (let i = 0; i < 3; i++) {
+    w.result('write', '', { path: '过程文件/check' + i + '.cjs', operation: 'create', after: 'buildAndLaunch()' })
+    w.result('pwsh', 'buildAndLaunch: build ok')
+    const message = await submit()
+    assert.match(message, i < 2 ? /不要为匹配格式/ : /交付现有成果/)
+  }
+  assert.equal(w.state().task.end, 'interrupted')
+  assert.deepEqual(w.state().task.draft.checks.map(c => c.id), [1])
+  await w.step('继续')
+  w.result('pwsh', 'buildAndLaunch: HTTP 200')
+  assert.match(await submit(), /完成/)
+  assert.equal(w.state().task.end, 'completed')
+})
+
 test('误引整理步骤只纠正到本版唯一的实测报告；覆盖报告后撤销对应证据', async t => {
   const w = workflow(t, '执行记录不属于作品')
   const file_path = '过程文件/result.md'

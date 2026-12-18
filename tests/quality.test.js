@@ -12,6 +12,33 @@ const result = (command, workdir = '过程文件', exitCode = 0) => receipt(task
   name: 'pwsh', callId: 'cmd', arguments: { command, workdir },
 }, { content: [{ type: 'text', text: 'chartHover: 19/19' }], value: { exitCode } }, [], process.cwd())
 
+test('入口按本项的实测结果认定，合并报告里的业务状态和其他检查不能替代启动', () => {
+  const entry = { ...check, id: 1, test: 'buildAndLaunch + responsiveScreenshot', marker: undefined, delivery: true }
+  const current = { ...task, checks: [entry, { ...check, id: 2 }] }
+  const read = text => receipt(current, { name: 'read', callId: 'report' }, { content: [{ type: 'text', text }] }, [])
+  for (const report of [
+    'buildAndLaunch + responsiveScreenshot | PASS=true | {"httpStatus":200,"shots":[1920,1366]}',
+    'buildAndLaunch + responsiveScreenshot: PASS=true\nbuildAndLaunch 实测：HTTP 200\nresponsiveScreenshot：1366×768',
+    'RESULT {"buildAndLaunch":{"httpStatus":200},"responsiveScreenshot":{"width":1366,"overflow":false}}',
+    JSON.stringify({ [entry.test]: { httpStatus: 200, shots: [1920, 1366] } }, null, 2),
+  ]) assert.deepEqual(read(report).matches, [1], report)
+  for (const report of [
+    'buildAndLaunch + responsiveScreenshot: build exit=0',
+    'buildAndLaunch + responsiveScreenshot: build done, not loaded',
+    'buildAndLaunch + responsiveScreenshot: PASS=true\nother: HTTP 200',
+    'buildAndLaunch + responsiveScreenshot: PASS=false | HTTP 200',
+    '{"buildAndLaunch + responsiveScreenshot":{"httpStatus":200},"pass":false}',
+    '{"buildAndLaunch + responsiveScreenshot":{"built":true,"unit":"运行正常"},"other":{"httpStatus":200}}',
+    '{"buildAndLaunch":{"httpStatus":200}}',
+  ]) assert.deepEqual(read(report).matches, [], report)
+  const batch = read('COMBINED_PASS=true {"buildAndLaunch + responsiveScreenshot":{"httpStatus":200,"loop":false},"chartHover":{"pass":false,"points":18}}')
+  assert.deepEqual(batch.matches, [1])
+  assert.deepEqual(batch.affected, [2])
+  const failed = read('{"buildAndLaunch + responsiveScreenshot":{"httpStatus":503},"chartHover":{"points":19}}')
+  assert.deepEqual(failed.affected, [1])
+  assert.deepEqual(failed.matches, [2])
+})
+
 test('按实际目录区分验证命令与可更改成品的命令；不能靠脚本名或非零退出码隐瞒写入', () => {
   const command = 'node verify-main.cjs > main.log 2>&1; $code=$LASTEXITCODE; Write-Output $code; Select-String -Path main.log -Pattern "FAIL|SUMMARY"'
   assert.deepEqual(result(command).matches, [1])

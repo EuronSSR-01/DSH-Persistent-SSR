@@ -181,9 +181,10 @@ function needEvidence(task, check, changed, why) {
   const options = suggestions(task, check, changed)
   const next = options.length ? '核对后填写对应 receipt：' + options.join('、')
     : check.proof === 'tool' && reportHint(task) ? '请从本版报告核对 ' + (check.marker || check.test)
+    : check.delivery ? '先查本版「' + (check.marker || check.test) + '」的实际入口记录（如 HTTP 状态、打开或运行结果）。仅构建不足，确实缺失才补测入口。'
     : (check.proof === 'image' && expectedScene(check) === 'stable'
       ? '当前版本需要开场结束后的默认画面。先读取与本版对应的稳定首屏，若没有再补截，不要重跑全套测试。' : '') +
-      '请在当前版本执行：' + check.test + (check.marker ? '，结果需含 ' + check.marker + ' 及实测值' : '') +
+      '先核对本版已有结果，仅在缺失时补测：' + check.test + (check.marker ? '，结果需含 ' + check.marker + ' 及实测值' : '') +
       (check.kind === 'open' ? '。若无法感知，标记 unable。' : '')
   throw new EvidenceGap('标准 ' + check.id + '：' + why + '。' + next)
 }
@@ -221,6 +222,9 @@ function assessItem(task, check, item, version, changed) {
       if (options.length > 1) needEvidence(task, check, changed, '存在多条候选记录，请指定编号')
       evidence = options[0]
     }
+    if (evidence?.ok && !evidence.write && evidence.affected?.includes(check.id)) {
+      needEvidence(task, check, changed, '#' + evidence.n + ' 本项验证失败，不能作为通过依据')
+    }
     if (!evidence?.ok || evidence.write || evidence.n <= since(task, check, changed)) {
       const why = !evidence ? '缺少记录' : !evidence.ok ? '执行未成功' : evidence.write ? '写入不能作证' : '记录已过期'
       needEvidence(task, check, changed, (item.receipt ? '#' + item.receipt + ' ' : '') + why +
@@ -230,7 +234,7 @@ function assessItem(task, check, item, version, changed) {
     if (mismatch) needEvidence(task, check, changed, '#' + evidence.n + ' ' + mismatch)
     if (!supports(evidence, check)) {
       const why = check.proof === 'tool'
-        ? '#' + evidence.n + ' 的实际输出没有本项结果。需含「' + (check.marker || check.test) + '」及实测值，不能仅列文件或复述结论'
+        ? '#' + evidence.n + ' 未识别出「' + (check.marker || check.test) + '」的实测结果，不代表作品失败'
         : '没有可实际感知的 ' + check.proof + ' 内容，文件规格、字幕和抽帧不能替代听评或完整观看'
       needEvidence(task, check, changed, why)
     }
@@ -252,6 +256,7 @@ function assess(task, args, problems) {
       [...submitted.keys(), ...carry].some(id => !task.checks.some(c => c.id === id)) ||
       [...carry].some(id => submitted.has(id))) throw new Error('请使用不重复的标准编号；变更项不能同时标记为不受影响。')
   const draft = []
+  const missing = []
   let report = ''
   const checks = task.checks.map(check => {
     const item = submitted.get(check.id)
@@ -276,7 +281,11 @@ function assess(task, args, problems) {
       return assessed
     } catch (err) {
       if (!(err instanceof EvidenceGap)) throw err
-      if (check.proof === 'tool' && !eligible(task, check, changed).length) report = reportHint(task)
+      if (check.proof === 'tool' && !eligible(task, check, changed).length) {
+        report = reportHint(task)
+        const entry = task.evidence.find(e => e.n === item.receipt)
+        if (item.status === 'pass' && (!entry || (entry.ok && !entry.affected?.includes(check.id)))) missing.push(check.id)
+      }
       problems.push(err.message)
       return check
     }
@@ -288,6 +297,7 @@ function assess(task, args, problems) {
     }
     if (report) problems.push(report)
     const error = new EvidenceGap(problems.join('\n') + (draft.length ? '\n同一候选已暂存 ' + draft.map(c => c.id).join('、') + '，只补缺口。' : ''))
+    if (missing.length) error.missing = missing
     // DSH rejects absent optional values encoded as explicit undefined.
     error.draft = { version: args.version, checks: draft }
     for (const key of ['challenge', 'selfReview', 'contrast', 'learning', 'preserve']) {

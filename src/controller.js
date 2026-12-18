@@ -414,13 +414,22 @@ export function createController({ ctx, read, write: publish, blocked }) {
         if (best && best !== task.best && copy) Object.assign(best, copy)
       } catch (err) {
         if (!(err instanceof EvidenceGap)) throw err
-        const same = record.gap?.serial === task.serial && record.gap.reason === err.message
-        record.gap = { serial: task.serial, reason: err.message, count: same ? record.gap.count + 1 : 1 }
-        const next = '待补验：' + err.message
-        if (record.gap.count >= 4) {
+        // New receipt numbers and rewritten reports are not progress on a
+        // missing measurement. A product edit or a resolved check is.
+        const key = err.missing
+          ? [task.lastWrite, err.missing, err.draft.checks.filter(c => c.status === 'pass').map(c => c.id)]
+          : [task.serial, err.message]
+        const signature = JSON.stringify(key)
+        const count = record.gap?.signature === signature ? record.gap.count + 1 : 1
+        record.gap = { signature, count }
+        const next = '待补验：' + err.message + (err.missing && count > 1
+          ? '\n同一缺口尚无新证据。不要为匹配格式另写脚本或重跑全套；核对已有报告，只补真实缺项。' : '')
+        if (count >= 4) {
           clearTimeout(record.timer)
-          patch(agent, { end: 'interrupted', reason: '反复提交相同缺口，已暂停补验。现有成果保留，尚未验收。', next })
-          return describe(read(agent).task) + '\n' + next
+          const reason = err.missing ? '标准 ' + err.missing.join('、') + ' 仍缺可确认的实测结果，已暂停重复补验。'
+            : '反复提交相同缺口，已暂停补验。现有成果保留，尚未验收。'
+          patch(agent, { end: 'interrupted', reason, next, draft: err.draft || task.draft || null })
+          return describe(read(agent).task) + '\n' + reason + '请交付现有成果，说明未验项与恢复条件。'
         }
         patch(agent, { next, draft: err.draft || null })
         return next

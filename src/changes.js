@@ -38,13 +38,15 @@ export function impact(task, exec, value, cwd) {
     }
     if (!product && (processFile || (script && !/(?:^|\/)(?:src|app|lib|public)\//iu.test(file))) && /\.(?:[cm]?[jt]sx?|py|sh|ps1)$/iu.test(file)) {
       if (scope === 'record') scope = 'test'
-      const source = [change?.before, change?.after, exec.arguments?.content].join('\n').toLowerCase()
-      const known = task.checks.filter(c => c.proof === 'tool' &&
-        (linked.includes(c) || [c.marker || c.test, c.marker || c.requirement].some(label => source.includes(label.toLowerCase()))))
-      const isNew = change?.before === null || change?.operation === 'create'
-      const impacted = known.length || isNew ? known : task.checks.filter(c => c.proof === 'tool')
-      for (const c of impacted) affected.add(c.id)
       for (const c of linked) if (c.proof === 'tool' || c.paths.some(p => relative(cwd, p) === file)) affected.add(c.id)
+      // A new diagnostic cannot have produced earlier measurements. Explicit
+      // dependencies above and failures when the script runs still count.
+      if (change.before === null || change.operation === 'create') continue
+      const source = [change.before, change.after, exec.arguments?.content].join('\n').toLowerCase()
+      const tools = task.checks.filter(c => c.proof === 'tool')
+      const known = tools.filter(c => linked.includes(c) ||
+        [c.marker || c.test, c.marker || c.requirement].some(label => source.includes(label.toLowerCase())))
+      for (const c of known.length ? known : tools) affected.add(c.id)
       continue
     }
     scope = 'product'

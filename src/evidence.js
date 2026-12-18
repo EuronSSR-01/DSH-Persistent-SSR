@@ -17,19 +17,40 @@ function labels(check) {
 const failed = /(?:\[(?:fail(?:ed)?|error)\]|\b(?:failed|fail|false)\b|未通过|失败)/iu
 const empty = /^(?:(?:ok|true|false|success|passed?|pass|done|通过|正常|成功|完成)\s*)?[.!。！]*$/iu
 
-// JSON reports often place the test name, outcome and details on different lines.
-function reportLines(text) {
-  if (/^\s*[\[{]/u.test(text)) {
-    try {
-      const report = JSON.parse(text)
-      const rows = Array.isArray(report) ? report : report.checks ?? report.results
-      if (Array.isArray(rows)) return rows.map(row => JSON.stringify(row))
-    } catch { /* Truncated tool output may still contain complete individual lines. */ }
+function namedResults(row) {
+  if (!row || typeof row !== 'object') return [{ line: String(row) }]
+  const field = ['marker', 'test', 'name', 'id'].find(k => typeof row[k] === 'string')
+  if (field) {
+    const { [field]: name, ...details } = row
+    return [{ name, line: name + ': ' + JSON.stringify(details) }]
   }
-  return text.split(/\r?\n/u)
+  const failed = row.pass === false || row.passed === false || row.ok === false || row.success === false ||
+    ['failed', 'fail', 'error'].includes(row.status)
+  return Object.entries(row).map(([name, value]) => ({
+    name, failed, line: name + ': ' + (typeof value === 'string' ? value : JSON.stringify(value)),
+  }))
 }
 
-function testResult(line, key) {
+// Keep the result of each named check together, even in a single-line batch.
+// A neighbouring check's HTTP status or failure must not change this one.
+function reportLines(text) {
+  const json = text.trim().replace(/^(?:[\w.-]*results?|[\w.-]+=true)\s+(?=[\[{])/u, '')
+  if (/^[\[{]/u.test(json)) {
+    try {
+      const report = JSON.parse(json)
+      const rows = report.checks ?? report.results ?? report
+      if (Array.isArray(rows)) return rows.flatMap(namedResults)
+      if (rows && typeof rows === 'object') return namedResults(rows)
+    } catch { /* Truncated tool output may still contain complete individual lines. */ }
+  }
+  return text.replace(/\r?\n[ \t]*(?=(?:http(?:status)?\s*[:=]?\s*\d{3}\b|file:\/\/))/gu, ' ')
+    .split(/\r?\n/u).map(line => ({ line }))
+}
+
+const httpStatus = /\bhttp(?:[_-]?status(?:code)?)?["']?\s*[:=]?\s*["']?(\d{3})\b/u
+const launch = /(?:已|实际|成功)(?:打开|启动|运行|渲染|播放|解码)|(?:打开|启动|运行|加载|渲染|播放|解码)(?:成功|完成)|\b(?:opened|loaded|rendered|launched)\b|file:\/\//u
+
+function testResult(line, key, delivery) {
   const pos = line.indexOf(key)
   if (pos < 0) return
   const bracketed = line[pos - 1] === '[' && line[pos + key.length] === ']'
@@ -39,13 +60,19 @@ function testResult(line, key) {
   const after = tail.replace(/^["']?\s*[:=：,\s-]*/u, '').trim()
   if (/\[(?:fail(?:ed)?|error)\]/iu.test(line) || failed.test(before.trimEnd().split(/\s+/u).at(-1) || '') ||
       /^(?:fail(?:ed)?\b|false\b|未通过|失败)/iu.test(after) ||
-      /"(?:pass|passed|success|ok)"\s*:\s*false|"status"\s*:\s*"(?:fail(?:ed)?|error)"/iu.test(line)) return 'fail'
+      /\b(?:pass|passed|success|ok)"?\s*[:=]\s*false\b|"status"\s*:\s*"(?:fail(?:ed)?|error)"/iu.test(line)) return 'fail'
   if (/^(?:"?(?:status|result)"?\s*:\s*")?(?:error|failed|fail|失败|未通过)\b/iu.test(after) ||
       /\b(?:exitcode|exit|fail|failed|failures)\s*[:=]\s*[1-9]\d*/iu.test(after)) return 'fail'
-  if (empty.test(after) || /^[)}\]"',\s]*$/u.test(after) ||
+  if (empty.test(after) || /^(?:null|\{\}|\[\]|[)}\]"',\s]*)$/u.test(after) || /^(?:pass|passed|success|ok)\s*[:=]\s*true$/u.test(after) ||
       /^(?:\[(?:pass|ok)\]|(?:pass(?:ed)?|ok|成功|通过))\s*$/iu.test(after)) return
-  if (/^"(?:(?:pass|passed|success|ok)"\s*:\s*true|status"\s*:\s*"(?:passed?|pass|ok|success)")\s*\}$/iu.test(after)) return
+  if (/^\{?"(?:(?:pass|passed|success|ok)"\s*:\s*true|status"\s*:\s*"(?:passed?|pass|ok|success)")\s*\}$/iu.test(after)) return
   if (/(?:^|\s)(?:echo|write-output|printf|console\.log)\s*[( '"]*$/iu.test(before)) return
+  if (delivery) {
+    const status = Number(httpStatus.exec(after)?.[1])
+    if (status >= 400 || /(?:loaded|opened|launched|rendered)"?\s*[:=]\s*false|(?:启动|打开|加载|运行)失败/u.test(after)) return 'fail'
+    if (/\bnot (?:loaded|opened|launched|rendered)\b|未(?:实际|成功)?(?:打开|启动|运行|加载|渲染)/u.test(after)) return
+    if (/build|构建|编译/u.test(line) && !(status >= 200 && status < 300) && !launch.test(after)) return
+  }
   return 'match'
 }
 
@@ -72,15 +99,26 @@ function matchReport(task, result, exec, ok, file) {
   for (const c of task.checks) {
     if (c.proof !== 'tool') continue
     const names = labels(c).map(label => label.toLowerCase())
+    // An unmarked "launch + screenshot" may be reported as two separate
+    // measurements. Require both within this call, not just the first name.
+    const parts = c.delivery && !c.marker ? c.test.toLowerCase().split(/\s+\+\s+/u) : []
+    const combined = parts.length > 1 && parts.every(specific)
+    const keys = combined ? [...names, ...parts] : names
+    const measured = new Set()
     let found = false, bad = false
-    for (const line of lines) {
-      for (const key of names) {
-        const verdict = testResult(line, key)
+    for (const { name, line, failed } of lines) {
+      const heading = combined && line.includes(names[0])
+      for (const key of heading ? names : keys) {
+        if (name !== undefined && name !== key) continue
+        const verdict = failed ? 'fail' : testResult(line, key, c.delivery)
         if (verdict === 'fail') bad = true
-        if (verdict === 'match' && !(c.delivery && /(?:build|构建|编译)/iu.test(line) &&
-            !/(?:打开|启动|运行|响应|渲染|loaded|http\s*200|file:\/\/|播放|解码)/iu.test(line))) found = true
+        if (verdict === 'match') {
+          if (names.includes(key)) found = true
+          else measured.add(key)
+        }
       }
     }
+    if (combined && parts.every(part => measured.has(part))) found = true
     if (found && timing?.renderer !== 'hardware' && needsHardware.test(c.requirement + c.test)) bad = true
     if (bad || (!ok && found)) failures.push(c.id)
     else if (found) matches.push(c.id)
