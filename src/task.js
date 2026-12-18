@@ -1,5 +1,5 @@
 import { LABELS, SUCCESS } from './session.js'
-import { conflict, expectedScene } from './scenes.js'
+import { conflict, expectedScene, preview } from './scenes.js'
 import { outputs, copyPath } from './candidates.js'
 import { nextVersion } from './continuation.js'
 import { deliveryMethod, visualPlan } from './visual.js'
@@ -147,10 +147,14 @@ export class EvidenceGap extends Error {}
 // a tool-call count. Do not interrupt planning, active workers or simple tasks.
 export function candidate(task) {
   if (!task.complex || task.running || task.lastWrite <= task.checkedAt) return
+  if (task.visual && task.artifacts?.length && task.artifacts.every(file => {
+    const name = (process.platform === 'win32' ? file.toLowerCase() : file).replaceAll('\\', '/')
+    return task.fileVersions?.[name] === null
+  })) return
   for (const entry of task.evidence) {
     if (!entry.ok || entry.write || entry.n <= task.lastWrite) continue
     const check = task.checks.find(c => entry.n > since(task, c, false) && (task.visual
-      ? c.kind === 'open' && supports(entry, c)
+      ? c.kind === 'open' && (c.proof === 'image' ? preview(entry, c) : supports(entry, c))
       : entry.matches?.includes(c.id)))
     if (check) return { id: check.id, receipt: entry.n }
   }
@@ -159,7 +163,7 @@ export function candidate(task) {
 export function suggestions(task, check, changed) {
   if (check.proof === 'reason') return []
   return eligible(task, check, changed).slice(-4)
-    .map(e => '#' + e.n + ' ' + (e.file || e.tool))
+    .map(e => '#' + e.n + ' ' + (e.file || e.tool) + (e.dimensions ? ' ' + e.dimensions : ''))
 }
 
 export function reportHint(task) {
@@ -203,6 +207,15 @@ function assessItem(task, check, item, version, changed) {
     needEvidence(task, check, changed, (expired ? '记录已过期 #' : '无此工具记录 #') + item.receipt)
   }
   if (needsProof) {
+    // A successful shell call that produced no result is often the step
+    // before reading the report. Only a unique, named, current test counts.
+    if (item.status === 'pass' && check.proof === 'tool' && !measured && evidence?.ok &&
+        (!evidence.write || evidence.scope === 'record') &&
+        evidence.n > since(task, check, changed) && ['pwsh', 'bash', 'read'].includes(evidence.tool) &&
+        !evidence.media.length && !evidence.matches?.length && !evidence.affected?.length) {
+      const options = eligible(task, check, changed)
+      if (options.length === 1 && options[0].tool === 'read' && options[0].file) evidence = options[0]
+    }
     if (!evidence) {
       const options = eligible(task, check, changed)
       if (options.length > 1) needEvidence(task, check, changed, '存在多条候选记录，请指定编号')
@@ -403,18 +416,22 @@ export function evaluate(task, args) {
     if (!args.next?.trim()) args.next = '请人工审阅：' + checks.filter(c => c.status === 'unable').map(c => c.requirement).join('；')
   }
   const observed = candidate(task)
-  const tested = task.evidence.some(e => !e.write && e.n > task.checkedAt && (e.matches?.length || e.media.length || !e.ok))
+  const tested = task.evidence.some(e => !e.write && e.n > task.checkedAt &&
+    (e.matches?.length || e.affected?.length || (e.media.length && !e.diagnostic && e.scene !== 'reference')))
   const learning = args.learning?.trim() || ''
   if (args.contrast) requireText(args.contrast.reason, '对照依据')
   const comparison = compare(task, checks, args)
-  const unresolved = task.review?.review.verdict === 'experiment' &&
-    !checks.some(c => c.evidence?.n > task.review.serial && c.evidence.ok && !c.evidence.write && supports(c.evidence, c))
+  const objection = task.review?.review
+  const unresolved = objection?.verdict === 'experiment' &&
+    !checks.some(c => (!objection.checkId || objection.checkId === c.id) &&
+      (!task.review.rejectedImage || c.evidence?.imageRef?.attachmentId !== task.review.rejectedImage) &&
+      c.evidence?.n > task.review.serial && c.evidence.ok && !c.evidence.write && supports(c.evidence, c))
   if (unresolved) comparison.improved = false
   const improved = args.decision !== 'repair_test' && comparison.improved === true
   const gained = improved ||
     !!(tested && learning && !task.attempts.some(a => a.learning === learning) && last?.result !== args.result)
   const changedRoute = !!last && last.route !== args.route
-  const stagnant = gained ? 0 : (changedRoute ? 1 : task.stagnant + 1)
+  const stagnant = gained ? 0 : (changedRoute && tested ? 1 : task.stagnant + 1)
   const attempt = {
     version: args.version, route: args.route, hypothesis: args.hypothesis, action: args.action,
     result: args.result, challenge: args.challenge, decision: args.decision, learning, tested,
@@ -456,8 +473,9 @@ export function evaluate(task, args) {
   if (validationGap !== null && accepting) {
     missing = '验证方法尚未证明有效。先对已知失败样本做检查，填 counterexample，再验证当前候选。'
   }
-  if (unresolved && accepting) {
-    missing = '独立复核还留有反例。请执行区分实验并提供新证据：' + task.review.review.test
+  if (unresolved && (accepting || args.decision === 'review')) {
+    missing = '独立复核还留有反例。先验证原因，不要重复送审。' +
+      (objection.checkId ? '只补标准 ' + objection.checkId + ' 的新证据：' : '请执行区分实验并提供新证据：') + objection.test
   }
   if (comparison.issue && !proposed) patch.next = comparison.issue + ' ' + patch.next
   if (accepting) missing ||= comparison.issue
@@ -522,7 +540,7 @@ export function evaluate(task, args) {
     return { patch, review: 'explore' }
   } else if (stagnant >= 2 && !patch.escalated) {
     patch.phase = 'challenge'
-    patch.next = '停止原样重试。质疑假设、输入和验证方法，找反例并更改实验。' + patch.next
+    patch.next = '停止原样重试。回看原始要求，找出预期与实际最早分叉的位置。用一个最小对照区分原因，先别继续调参或送审。' + patch.next
   } else if (!gained && patch.escalated) {
     patch.phase = 'compare'
     patch.next = '同一输入和标准下验证另一条可信路线，记录被排除的假设。' + patch.next

@@ -51,8 +51,13 @@ function testResult(line, key) {
 
 const needsHardware = /真实硬件|硬件加速|硬件.*帧率|真机性能/iu
 
-function matchReport(task, result, name, ok, file) {
+function matchReport(task, result, exec, ok, file) {
+  const { name } = exec
   const matches = [], failures = []
+  if (['pwsh', 'bash'].includes(name) &&
+      /^\s*(?:echo|printf|write-output)\s+(?:'[^']*'|"[^"$\x60]*")\s*;?\s*$/iu.test(exec.arguments?.command || '')) {
+    return { matches, failures }
+  }
   if (/^(?:read_image|read_audio|read_video|job_kill|job_list|ls|list|glob|grep|search|present)$/u.test(name)) {
     return { matches, failures }
   }
@@ -114,7 +119,7 @@ export function receipt(task, exec, result, modalities, cwd, observed) {
   }
   if (media.includes('image')) {
     const ref = result.content.find(b => b.type === 'image')?.attachment
-    Object.assign(entry, imageDetails(file, value?.image, ref))
+    Object.assign(entry, imageDetails(file, value?.image, ref, task))
     if (ref?.attachmentId && task.visual) entry.imageRef = ref
   }
   if (write) {
@@ -123,7 +128,7 @@ export function receipt(task, exec, result, modalities, cwd, observed) {
       Object.assign(entry, changes)
     }
   } else {
-    const { matches, failures, timing } = matchReport(task, result, exec.name, ok, file)
+    const { matches, failures, timing } = matchReport(task, result, exec, ok, file)
     if (timing && ok) entry.timing = timing
     if (ok && hasArtifact(result, exec.name)) entry.artifact = true
     if (ok) entry.matches = matches
@@ -160,7 +165,8 @@ function trimEvidence(task) {
 }
 
 export function recordReceipt(task, entry) {
-  const evidence = [...task.evidence, entry]
+  const evidence = entry.replaced ? task.evidence.filter(e => !entry.replaced.includes(e.n)) : [...task.evidence]
+  evidence.push(entry)
   const product = entry.write && (entry.scope === 'product' || (!entry.scope && entry.ok))
   const affected = entry.affected ?? (product ? task.checks.map(c => c.id) : [])
   const next = { ...task, evidence, serial: entry.n }

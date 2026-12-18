@@ -11,6 +11,7 @@ function relative(cwd, file) {
 export function impact(task, exec, value, cwd) {
   const changes = value?.operations?.flatMap(op => op.changes || []) ?? [value]
   const affected = new Set()
+  const replaced = new Set()
   let scope = 'record'
   const all = task.checks.map(c => c.id)
   const unknown = { scope: 'product', affected: all }
@@ -26,6 +27,9 @@ export function impact(task, exec, value, cwd) {
     const processFile = processDir.test(file) && !/(?:^|\/)(?:src|source|app|build)[/._-]/iu.test(file)
     const script = /(?:^|\/)(?:tests?|__tests__|specs?|验证)\/|(?:^|[./_-])(?:test|spec|probe|verify|check)(?:[._-]|$)/iu.test(file)
     if (recordFile(task, file, cwd)) {
+      for (const e of task.evidence) {
+        if (!e.write && e.file && relative(cwd, e.file) === file) replaced.add(e.n)
+      }
       for (const c of task.checks) {
         const evidence = [c.evidence, task.draft?.checks.find(d => d.id === c.id)?.evidence]
         if (evidence.some(e => e?.file && relative(cwd, e.file) === file)) affected.add(c.id)
@@ -53,7 +57,7 @@ export function impact(task, exec, value, cwd) {
     if (!linked.length || /(?:^|\/)(?:package(?:-lock)?\.json|[^/]+\.config\.\w+|[^/]+\.lock)$/iu.test(file)) return unknown
     for (const c of task.checks) if (!c.paths?.length || c.delivery || linked.includes(c)) affected.add(c.id)
   }
-  return { scope, affected: [...affected] }
+  return { scope, affected: [...affected], ...(replaced.size && { replaced: [...replaced] }) }
 }
 
 const processDir = /(?:^|\/)(?:过程文件|验证记录|test-results|playwright-report|screenshots|evidence|diagnostics)(?:\/|$)/iu
@@ -65,7 +69,11 @@ function local(file) {
 
 function recordFile(task, file, cwd) {
   if (!local(file) || !processDir.test(file) || !recordType.test(file)) return false
-  const assigned = [...(task.artifacts || []), ...task.checks.flatMap(c => c.paths || [])]
+  // An explicitly excluded work log may be kept as a text snapshot. It is
+  // still a dependency if any criterion names it in paths.
+  const excluded = /(?:过程文件|执行记录|验证记录)[^。\n]{0,16}不属于(?:作品|交付物|成品)/u.test(task.request) &&
+    task.artifacts?.some(p => !processDir.test(relative(cwd, p)))
+  const assigned = [...(excluded ? [] : task.artifacts || []), ...task.checks.flatMap(c => c.paths || [])]
   return !assigned.some(name => {
     const p = relative(cwd, name)
     return p === file || file.startsWith(p + '/')
@@ -89,12 +97,12 @@ export function reportPaths(exec, cwd, output) {
 export function productFiles(task, exec, value, cwd) {
   const changes = value?.operations?.flatMap(op => op.changes || []) ?? [value]
   return changes.map(change => relative(cwd, change?.path || exec.arguments?.file_path))
-    .filter(file => local(file) && !recordFile(task, file, cwd))
+    .filter(file => local(file) && (Object.hasOwn(task.fileVersions || {}, file) || !recordFile(task, file, cwd)))
 }
 
 const interpreter = /^(?:node|python(?:\d+(?:\.\d+)*)?|py|pwsh|bash|sh|ruby|perl)(?:\.exe)?\s+/iu
 const verify = /(?:^|[./_-])(?:tests?|spec|probe|verify|check|validate|smoke|capture)(?:[._/-]|$)/iu
-const explicitWrite = /\b(?:copyfile|rename|rmtree|set-content|add-content|out-file|copy-item|move-item|remove-item|new-item|writefile(?:sync)?|write_text|write_bytes|unlink|mkdir|touch|rm|mv|cp|tee|sed\s+-i)\b|(?:npm|pnpm|yarn)(?:\.cmd)?\s+(?:install|ci|add|(?:run )?build)\b/iu
+const explicitWrite = /\b(?:copyfile|rename|rmtree|set-content|add-content|out-file|copy-item|move-item|remove-item|new-item|writefile(?:sync)?|writeall(?:text|bytes|lines)|tofile|write_text|write_bytes|unlink|mkdir|touch|rm|mv|cp|tee|sed\s+-i)\b|(?:npm|pnpm|yarn)(?:\.cmd)?\s+(?:install|ci|add|(?:run )?build)\b/iu
 
 // Classification is only for evidence expiry, never permission to run a command.
 // Resolve the interpreter input and every redirected report in the execution cwd.
@@ -109,6 +117,7 @@ function shellEdit(task, exec, cwd, measured) {
   // A PowerShell here-string can contain output such as "20->20". Only
   // shell-level redirections count; explicit writes above still apply inside it.
   const clean = command.replace(/@(["'])\r?\n[\s\S]*?^\1@\s*\|\s*(?:python|py|node)\s+-(?=\s*;|\s*$)/gmu, '')
+    .replace(/\bWrite-Output\s+\(?"[^"\r\n]*"/giu, 'Write-Output')
     .replace(/@(["'])\r?\n[\s\S]*?^\1@/gmu, '').replace(/\b2>&1\b/gu, '')
   for (const m of clean.matchAll(/>{1,2}\s*(?:"([^"]*)"|'([^']*)'|([^\s;|&]+))/gu)) {
     const name = m[1] || m[2] || m[3]
@@ -121,7 +130,8 @@ function shellEdit(task, exec, cwd, measured) {
       if (/^(?:&\s*)?\S+\.(?:ps1|cmd|bat|sh|exe)(?:\s|$)/iu.test(text)) return true
       // A quoted progress/exit message is output, not another command.
       if (/^(?:'[^']*'|"[^"\x60()]*")$/u.test(text)) continue
-      if (validation && text && !/^(?:\$\w+\s*=\s*\$LASTEXITCODE$|Get-Content\b|Select-String\b|Write-Output\b|cat\b|tail\b|head\b|echo\b|exit\b)/iu.test(text)) return true
+      if (validation && measured && /^(?:\$\w+\s*=\s*\(?\$\w+\.|foreach\s*\(|\(Get-Item\b|\}$)/iu.test(text)) continue
+      if (validation && text && !/^(?:\$\w+\s*=\s*\$LASTEXITCODE$|(?:\$\w+\s*=\s*)?Get-Content\b|Select-String\b|Write-Output\b|cat\b|tail\b|head\b|echo\b|exit\b)/iu.test(text)) return true
       continue
     }
     const input = text.replace(interpreter, '')
@@ -146,13 +156,40 @@ function auxiliaryWrite(task, exec, cwd) {
   const resolve = name => relative(cwd, path.resolve(cwd, workdir, name))
   const files = []
   const roots = new Map()
-  for (const m of command.matchAll(/\b(\w+)\s*=\s*Path\(['"]([^'"]+)['"]\)/gu)) roots.set(m[1], resolve(m[2]))
+  for (const m of command.matchAll(/\b(\w+)\s*=\s*(?:Path\(|path\.resolve\(|\(Resolve-Path\s+(?:-LiteralPath\s+)?)['"]([^'"]+)['"]\)/giu)) roots.set(m[1], resolve(m[2]))
+  for (const m of command.matchAll(/\$(\w+)\s*=\s*Join-Path\s+\$(\w+)\s+'([^']+)'/giu)) {
+    if (roots.has(m[2])) roots.set(m[1], relative(cwd, path.join(roots.get(m[2]), m[3])))
+  }
   const dirs = new Map([...roots].filter(([, dir]) => processDir.test(dir)))
   for (const m of command.matchAll(/\b(\w+)\s*=\s*(\w+)\s*\/\s*['"]([^'"]+)['"]/gu)) {
     if (roots.has(m[2]) && processDir.test(m[3])) dirs.set(m[1], path.join(roots.get(m[2]), m[3]))
   }
   let rest = command.replace(/\b(?:Set-Content|Out-File)\s+(?:-(?:Encoding|LiteralPath|FilePath|Path)\s+(?:utf\w+\s+)?)?['"]([^'"]+)['"]|(?:\w+\.)?writeFile(?:Sync)?\(\s*['"]([^'"]+)['"]/giu,
     (_, ps, js) => { files.push(resolve(ps || js)); return '' })
+  rest = rest.replace(/\b(?:writeFile(?:Sync)?|toFile)\(\s*path\.join\((\w+),\s*['"]([^'"]+)['"]\)/gu,
+    (whole, dir, name) => {
+      if (!dirs.has(dir)) return whole
+      files.push(relative(cwd, path.join(dirs.get(dir), name)))
+      return ''
+    })
+  rest = rest.replace(/\bWriteAll(?:Text|Bytes|Lines)\(\(Join-Path \(Get-Location\) '([^']+)'\)/giu,
+    (_, name) => { files.push(resolve(name)); return '' })
+  // A guarded temporary browser profile is not a product or a test result.
+  // Do not generalize an unresolved recursive delete to other directories.
+  let profileCleanup = false
+  rest = rest.replace(/\$(\w+)\.StartsWith\(\$(\w+)[^)]*\)\s*\)\s*\{\s*Remove-Item\s+-LiteralPath\s+\$\1\s+-Recurse\b/giu,
+    (whole, _, dir) => {
+      if (!dirs.has(dir) || !local(dirs.get(dir)) || !/(?:^|[\\/'"])\.?(?:chrome|chromium|browser|edge)[-_]profile['"]/imu.test(command)) return whole
+      profileCleanup = true
+      return ''
+    })
+  rest = rest.replace(/\bRemove-Item\s+(?:-LiteralPath\s+)?(?:'([^']+)'|\$(\w+)|\(Join-Path\s+\$(\w+)\s+'([^']+)'\))(?=\s|;|$)/giu,
+    (whole, literal, variable, dir, name) => {
+      const file = literal ? resolve(literal) : variable ? roots.get(variable) : dirs.has(dir) && path.join(dirs.get(dir), name)
+      if (!file || !recordFile(task, relative(cwd, file), cwd)) return whole
+      files.push(relative(cwd, file))
+      return ''
+    })
   rest = rest.replace(/\bCopy-Item\s+(?:-LiteralPath\s+)?['"]([^'"]+)['"]\s+(?:-Destination\s+)?['"]([^'"]+)['"]/giu,
     (whole, source, destination) => {
       if (!recordFile(task, resolve(source), cwd) || !recordFile(task, resolve(destination), cwd)) return whole
@@ -182,7 +219,7 @@ function auxiliaryWrite(task, exec, cwd) {
       const names = values.split(',').map(v => /:\s*['"]([^'"]+)['"]\s*$/u.exec(v)?.[1] || '')
       return collect(dir, names) ? '' : whole
     })
-  if (!files.length) return
+  if (!files.length && !profileCleanup) return
   // Check separate script invocations, not the inline script that wrote the record.
   for (const part of rest.split(/;|&&|\|\||\r?\n/u)) {
     const script = part.trim()
@@ -192,6 +229,7 @@ function auxiliaryWrite(task, exec, cwd) {
   if (explicitWrite.test(rest) || /\b(?:open\([^\n)]*,\s*['"][wax+]|rename|replaceSync|rmtree|writeFile|save\(|copyfile\()|(?:^|\s)>{1,2}(?!&)/imu.test(rest)) return
   if (files.some(file => !local(file) || !processDir.test(file) ||
       !(recordFile(task, file, cwd) || /\.(?:[cm]?[jt]s|py|ps1|sh)$/iu.test(file)))) return
+  if (!files.length) return { scope: 'record', affected: [] }
   const changes = files.map(path => ({ path, after: command }))
   return impact(task, exec, { operations: [{ changes }] }, cwd)
 }
@@ -199,10 +237,10 @@ function auxiliaryWrite(task, exec, cwd) {
 export function shellImpact(task, exec, cwd, observed) {
   if (!['pwsh', 'bash'].includes(exec.name)) return
   const change = observed && changedFiles(task, observed, cwd)
-  if (change) return change
+  if (change && change.scope !== 'record') return change
   const measured = observed && Object.entries(observed).some(([file, version]) =>
     version != null && version === task.fileVersions?.[file] && !processDir.test(file))
-  if (!shellEdit(task, exec, cwd, measured)) return
+  if (!shellEdit(task, exec, cwd, measured)) return change
   if (measured) {
     // An isolated rebuild still needs a launch check. Never use its stdout
     // as proof of delivery, or infer the impact of compound build scripts.

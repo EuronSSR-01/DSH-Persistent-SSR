@@ -1,10 +1,10 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { receipt, startTask, plan } from '../src/task.js'
+import { candidate, receipt, startTask, plan } from '../src/task.js'
 import { blindPair, claimFiles, preference } from '../src/delegation.js'
 import { lightMap, timingAdvice, timingReport } from '../src/diagnostics.js'
 import { imageDetails, comparable, conflict } from '../src/scenes.js'
-import { qualityAdvice, iterationAdvice } from '../src/visual.js'
+import { qualityAdvice, iterationAdvice, visualAdvice } from '../src/visual.js'
 
 const check = { kind: 'hard', proof: 'tool', test: '取值', marker: 'chartHover', requirement: '趋势图悬停读数' }
 const task = { ...startTask('校验交互', 0), checks: [{ ...check, id: 1 }] }
@@ -88,6 +88,35 @@ test('原始附件在没有额外图片元数据时仍可比较；不混用开�
   assert.equal(conflict(entry, { ...c, scene: 'intro' }), '')
 })
 
+test('参考、原图编辑与重建按原题区分；素材、局部和诊断不抢占整幅首稿', () => {
+  const design = request => plan(startTask(request, 0), { goal: '按参考图还原插画', visual: true,
+    complex: true, limits: '本地', checks: [check] })
+  assert.equal(design('直接在原图上增加雨点，不要重绘').creative, '原图编辑')
+  assert.equal(design('参考图只借鉴色彩，自由创作插画').proactive, true)
+  const fixed = design('按参考图配色重绘插画')
+  assert.match(visualAdvice(fixed), /底板.*核查实现/)
+  const current = { ...task, ...fixed, lastWrite: 1, serial: 1, inputImages: ['source'], evidence: [],
+    artifacts: ['index.html'], fileVersions: { 'index.html': null } }
+  function see(file, attachmentId = file) {
+    const row = receipt(current, { name: 'read_image', callId: file, arguments: { file_path: file } },
+      { content: [{ type: 'image', attachment: { attachmentId } }] }, ['image'])
+    current.serial = row.n
+    current.evidence.push(row)
+    return row
+  }
+  see('screen.png')
+  assert.equal(candidate(current), undefined)
+  current.fileVersions['index.html'] = 'ready'
+  current.lastWrite = current.serial
+  for (const file of ['ref_1.png', 'mask.png', '局部放大.png', 'scene_diff.png']) see(file)
+  see('first.png', 'source')
+  assert.equal(candidate(current), undefined)
+  const frame = see('default-1440x900.png')
+  assert.equal(candidate(current).receipt, frame.n)
+  const alias = see('reduced-1440x900.png', frame.imageRef.attachmentId)
+  assert.match(conflict(alias, { proof: 'image', scene: 'reduced', requirement: '关闭动效' }), /画面状态不符/)
+})
+
 test('盲评按随机归属还原结论，普通 sufficient 不能代替 A/B 择优', () => {
   const pair = { currentLabel: 'B', against: 'v1', id: 1 }
   const decide = vote => preference(pair, { preference: vote, finding: '主角轮廓更清楚' }, 'v2')
@@ -130,6 +159,15 @@ sheet.save(root/'motion.png')
   assert.equal(run(record + "; Set-Content 'index.html' 'new'").scope, 'product')
   assert.equal(run(record + '; node src/change.js').scope, 'product')
   assert.equal(run(record, 'v2').scope, 'product')
+  const cleanup = "$p=(Resolve-Path '过程文件').Path; $f=Join-Path $p 'check.txt'; Remove-Item -LiteralPath $f"
+  const profile = "$p=(Resolve-Path '过程文件').Path; $d=Join-Path $p '.browser-profile'; if($d.StartsWith($p)){ Remove-Item -LiteralPath $d -Recurse }"
+  const sheet = "const d=path.resolve('过程文件'); image.toFile(path.join(d,'sheet.png')); fs.writeFileSync(path.join(d,'summary.txt'), data)"
+  for (const command of [cleanup, profile, sheet]) {
+    assert.equal(run(command).scope, 'record')
+    assert.equal(run(command, 'v2').scope, 'product')
+    assert.equal(run(command + '; node src/change.js').scope, 'product')
+  }
+  assert.equal(run("Remove-Item -LiteralPath $unknown -Recurse").scope, 'product')
   assert.equal(run("node 'src/change.js'").scope, 'product')
   const build = run('npm run build')
   assert.deepEqual(build.affected, [2])

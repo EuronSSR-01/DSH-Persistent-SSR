@@ -169,21 +169,43 @@ test('分开检查硬要求和视觉质量，拒绝退步，恢复的是先前�
 })
 
 test('关键方向提前复核，独立反例未经复验不得交付；无 Max 的复核端提前提示', async t => {
-  const w = workflow(t, '开发界面', [{ verdict: 'experiment', finding: '窄屏有遮挡', action: '缩小间距', test: '按 320px 复验' }, enough])
+  const w = workflow(t, '开发界面', [{ verdict: 'experiment', checkId: 2, finding: '窄屏有遮挡', action: '缩小间距', test: '按 320px 复验' }, enough])
   await w.run('plan', { ...plan, complex: true, visual: true })
-  w.evidence(1)
+  w.evidence(1, { imageRef: { attachmentId: 'original' } })
   await w.run('checkpoint', { decision: 'continue', result: '首版', checks: [pass(1, 1), pass(2, 1, '按钮上下排布')] })
   assert.equal(w.state().task.phase, 'compare')
   assert.match(await w.run('checkpoint', done), /独立复核还留有反例/)
-  assert.equal(w.calls.length, 1)
   w.evidence(2)
-  await w.run('checkpoint', { ...done, checks: [pass(2, 2, '窄屏无截断')] })
+  assert.match(await w.run('checkpoint', { ...done, decision: 'review', checks: [pass(1, 2)] }), /只补标准 2/)
+  assert.equal(w.calls.length, 1)
+  w.evidence(3, { imageRef: { attachmentId: 'original' }, file: 'copy.png' })
+  assert.match(await w.run('checkpoint', { ...done, checks: [pass(2, 3, '窄屏无截断')] }), /只补标准 2/)
+  w.evidence(4, { imageRef: { attachmentId: 'narrow' } })
+  await w.run('checkpoint', { ...done, checks: [pass(2, 4, '窄屏无截断')] })
   assert.equal(w.state().task.end, 'completed')
   assert.equal(w.calls.length, 2)
   const limited = workflow(t, '检查')
   limited.ctx.llm.resolveModelInfo = async () => ({ reasoning: { efforts: [] } })
   assert.match(await limited.run('plan', { ...plan, complex: true }), /未声明支持 Max/)
   assert.equal(limited.calls.length, 0)
+})
+
+test('连续收到反例时提示主会话查因，不向盲审泄露旧结论，也不追加委派', async t => {
+  const w = workflow(t, '检查主画面')
+  await w.run('plan', plan)
+  const reports = ['待解决：侧光下出现第二层轮廓', '待解决：同一机位仍有双边', '明暗过渡自然，符合要求']
+  w.ctx.subagents.startActivation = spec => {
+    assert.doesNotMatch(spec.prompt[0].text, /第二层轮廓|仍有双边/)
+    return { result: Promise.resolve({ stopReason: 'completed', output: [{ type: 'text', text: reports.shift() }] }) }
+  }
+  async function inspect() {
+    await w.run('delegate', { jobs: [{ role: 'visual', context: 'fresh', label: '光影', prompt: '检查画面' }] })
+    return JSON.parse(await w.run('collect'))[0]
+  }
+  assert.equal((await inspect()).hint, undefined)
+  assert.match((await inspect()).hint, /最小对照.*原失败条件/)
+  assert.equal((await inspect()).hint, undefined)
+  assert.equal(w.state().task.counts.delegated, 3)
 })
 
 test('独立探索单独计数；普通补验不会伪造通过或因无限原样重试而耗尽额度', async t => {
@@ -311,9 +333,30 @@ test('一份报告自动关联多项，歧义和缺口一起反馈，补交时�
   assert.deepEqual(w.state().task.checks.map(c => c.evidence.n), [1, 1, 2, 4])
 })
 
+test('误引整理步骤只纠正到本版唯一的实测报告；覆盖报告后撤销对应证据', async t => {
+  const w = workflow(t, '执行记录不属于作品')
+  const file_path = '过程文件/result.md'
+  await w.run('plan', { ...plan, artifacts: ['index.html', file_path],
+    checks: [check, { ...check, proof: 'image' }] })
+  w.result('pwsh', 'report ready')
+  w.result('read', '打开入口：HTTP 200', {}, { file_path })
+  w.evidence(3, { matches: [] })
+  await w.run('checkpoint', { ...done, decision: 'continue', checks: [pass(1, 1), pass(2, 3)] })
+  assert.equal(w.state().task.checks[0].evidence.n, 2)
+  w.result('edit', '', { path: file_path, after: '新报告' })
+  assert.equal(w.state().task.lastWrite, 0)
+  assert.deepEqual(w.state().task.checks.map(c => c.status), ['pending', 'pass'])
+  assert.match(await w.run('checkpoint', { ...done, checks: [pass(1, 2)] }), /过期/)
+  w.result('pwsh', 'report ready')
+  for (const file of ['a.txt', 'b.txt']) w.result('read', '打开入口：HTTP 200', {}, { file_path: '过程文件/' + file })
+  assert.match(await w.run('checkpoint', { ...done, checks: [pass(1, 5)] }), /#6.*#7/)
+})
+
 test('标识、伪成功、同名文件和混合失败均不能证明成功，后来的失败撤销旧证据', async t => {
   const w = workflow(t, '验证图表')
   await w.run('plan', { ...plan, checks: [{ ...check, marker: 'chartHover' }] })
+  w.result('pwsh', 'chartHover: 19/19', {}, { command: "Write-Output 'chartHover: 19/19'" })
+  assert.deepEqual(w.state().task.evidence.at(-1).matches, [])
   for (const output of ['PASS', 'chartHover: PASS', 'chartHover', 'chartHover.log 232',
     'chartHoverExtra: 19/19', 'chartHover: 通过', 'chartHover: 0/19 [FAIL]',
     '{"checks":[{"marker":"chartHover","status":"pass"}]}', '[PASS] chartHover: 19/19\n[FAIL] chartHover: 点位偏移',

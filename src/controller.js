@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { active, resumable, delegationStatus, release } from './session.js'
 import { startTask, plan, evaluate, receipt, describe, mutations, suggestions, projectRestriction, EvidenceGap, candidate, reportHint } from './task.js'
 import { remember, retain, savedOutput, checkCopy, capture, historyOf, copyPath } from './candidates.js'
-import { Delegations, blindPair, preference, reviewRequest, reviewResult, scopeChild } from './delegation.js'
+import { Delegations, blindPair, preference, reviewHint, reviewRequest, reviewResult, scopeChild } from './delegation.js'
 import { POLICY, registerTools } from './tools.js'
 import { candidateAdvice, visualAdvice, qualityAdvice, iterationAdvice } from './visual.js'
 import { inspectImage, timingAdvice } from './diagnostics.js'
@@ -107,7 +107,7 @@ export function createController({ ctx, read, write: publish, blocked }) {
       counts.delegated++
       if (mode === 'explore') counts.explored++
       else if (mode) counts.reviewed++
-      const assignment = { id, duty, automatic: !!mode, state: 'running' }
+      const assignment = { id, duty, automatic: !!mode, state: 'running', revision: task.revision }
       patch(agent, { counts, assignments: [...(task.assignments || []), assignment] })
     })
     record.pool.settled = (id, state) => {
@@ -281,11 +281,15 @@ export function createController({ ctx, read, write: publish, blocked }) {
 
   function rememberReports(agent, reports) {
     const task = current(agent)
-    if (!task?.assignments || !reports.length) return
+    if (!task?.assignments || !reports.length) return reports
     patch(agent, { assignments: task.assignments.map(job => {
       const result = reports.find(r => r.id === job.id)
       return result ? { ...job, summary: (result.error || result.output || '').slice(0, 800) } : job
     }) })
+    return reports.map(report => {
+      const hint = !report.error && reviewHint(task, report.id, report.output)
+      return hint ? { hint, ...report } : report
+    })
   }
 
   async function run(agent, name, args, signal) {
@@ -295,16 +299,18 @@ export function createController({ ctx, read, write: publish, blocked }) {
     if (name === 'persistent_status') {
       const changed = (args.version && args.version !== task.version) || task.lastWrite > task.checkedAt
       return JSON.stringify({
-        release, pluginIssue: record.fault, creative: task.creative, planIdea: task.planIdea, history: historyOf(task), choice: task.choice,
+        release, pluginIssue: record.fault, version: task.version, phase: task.phase, next: task.next,
+        draft: task.draft?.checks.map(c => c.id), reportHint: reportHint(task), activeJobs: [...record.jobs],
         goal: task.goal, limits: task.limits, checks: task.checks.map(check => ({
           ...check, suggestions: suggestions(task, check, changed),
-        })), previous: task.inherited, evidence: task.evidence, version: task.version,
+        })), previous: task.inherited,
         end: task.end, reason: task.reason, delegation: delegationStatus(task), counts: task.counts,
+        evidence: task.evidence.map(({ imageRef, call, ...entry }) => entry),
+        creative: task.creative, planIdea: task.planIdea, history: historyOf(task), choice: task.choice,
         assignments: task.assignments, profiles: task.profiles, delivery: task.delivery, direction: task.direction,
         review: task.review, reference: task.reference, earlier: task.earlier, priorReview: task.priorReview,
-        draft: task.draft?.checks.map(c => c.id), reportHint: reportHint(task), activeJobs: [...record.jobs],
         saved: task.snapshot || task.best?.copy ? savedOutput(task) : undefined,
-        attempts: task.attempts.slice(-6), best: task.best, next: task.next, phase: task.phase,
+        attempts: task.attempts.slice(-6), best: task.best,
         running: [...record.pool.jobs.keys()], capabilities: record.modalities,
       })
     }
@@ -370,8 +376,7 @@ export function createController({ ctx, read, write: publish, blocked }) {
       if (name === 'persistent_collect') {
         const reports = await record.pool.collect(args.ids, signal)
         ensureCurrent()
-        rememberReports(agent, reports)
-        return JSON.stringify(reports)
+        return JSON.stringify(rememberReports(agent, reports))
       }
       if (task.running) throw new Error('先调用 persistent_collect 回收委派，整合并独立验证后再作阶段决定。')
       if (args.keepJobs?.some(id => !record.jobs.has(id))) throw new Error('keepJobs 只能指定本任务仍在运行的作业。')
@@ -518,6 +523,9 @@ export function createController({ ctx, read, write: publish, blocked }) {
         const prior = editing ? await reconcile(agent, read(agent).task, signal) : null
         const request = editing ? prior.request + '\n最新修正：' + input : input
         const task = startTask(request, state.minutes, prior)
+        const images = messages.filter(m => m.source.kind === 'user').flatMap(m => m.content)
+          .filter(b => b.type === 'image' && b.attachment?.attachmentId).map(b => b.attachment.attachmentId)
+        if (images.length || prior?.inputImages) task.inputImages = [...new Set([...(prior?.inputImages || []), ...images])]
         record.previousTest = null
         record.timingHint = ''
         record.repeat = ''
@@ -668,8 +676,8 @@ export function createController({ ctx, read, write: publish, blocked }) {
       const generation = record.generation
       const reports = await record.pool.collect([], signal)
       if (!signal.aborted && current(agent) && generation === record.generation) {
-        rememberReports(agent, reports)
-        agent.steer(notice('委派已回收。核查实际产物，按原始标准验证后再交付：' + JSON.stringify(reports)))
+        const findings = rememberReports(agent, reports)
+        agent.steer(notice('委派已回收。核查实际产物，按原始标准验证后再交付：' + JSON.stringify(findings)))
       }
       return
     }
