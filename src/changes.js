@@ -26,11 +26,15 @@ export function impact(task, exec, value, cwd) {
     const product = task.artifacts?.some(p => relative(cwd, p) === file)
     const processFile = processDir.test(file) && !/(?:^|\/)(?:src|source|app|build)[/._-]/iu.test(file)
     const script = /(?:^|\/)(?:tests?|__tests__|specs?|验证)\/|(?:^|[./_-])(?:test|spec|probe|verify|check)(?:[._-]|$)/iu.test(file)
-    if (recordFile(task, file, cwd)) {
+    const docs = !product && /(?:^|\/)docs\/.*\.md$/iu.test(file) &&
+      /工程|项目|软件|系统|应用|网页|网站|程序|前端|后端|接口|插件/iu.test(task.goal) &&
+      !/文档(?:站|网站|交付)|知识库|静态站点|(?:撰写|编写|制作).{0,8}文档/u.test(task.goal)
+    if (recordFile(task, file, cwd) || docs) {
       for (const e of task.evidence) {
         if (!e.write && e.file && relative(cwd, e.file) === file) replaced.add(e.n)
       }
       for (const c of task.checks) {
+        if (docs && (linked.includes(c) || /文档|说明书|交付清单|验收报告|整改报告/u.test(c.requirement))) affected.add(c.id)
         const evidence = [c.evidence, task.draft?.checks.find(d => d.id === c.id)?.evidence]
         if (evidence.some(e => e?.file && relative(cwd, e.file) === file)) affected.add(c.id)
       }
@@ -69,8 +73,9 @@ function local(file) {
   return file && !path.isAbsolute(file) && !/^(?:\.\.(?:\/|$)|[A-Za-z]:)/u.test(file)
 }
 
-function recordFile(task, file, cwd) {
-  if (!local(file) || !processDir.test(file) || !recordType.test(file)) return false
+function recordFile(task, file, cwd, measured = false) {
+  if (!local(file) || !recordType.test(file)) return false
+  if (!processDir.test(file) && !(measured && /\.log$/iu.test(file))) return false
   // An explicitly excluded work log may be kept as a text snapshot. It is
   // still a dependency if any criterion names it in paths.
   const excluded = /(?:过程文件|执行记录|验证记录)[^。\n]{0,16}不属于(?:作品|交付物|成品)/u.test(task.request) &&
@@ -89,7 +94,7 @@ export function reportPaths(exec, cwd, output) {
   function add(name) {
     if (!name || /[$*?]/u.test(name)) return
     const file = relative(cwd, path.isAbsolute(name) ? name : path.join(workdir, name))
-    if (local(file) && processDir.test(file) && /\.(?:log|txt|json|csv)$/iu.test(file)) files.add(file)
+    if (local(file) && (/\.log$/iu.test(file) || (processDir.test(file) && /\.(?:txt|json|csv)$/iu.test(file)))) files.add(file)
   }
   for (const m of command.matchAll(/(?:>|(?:Get-Content|cat)\s+(?:-LiteralPath\s+)?|Path\(r?)\s*(?:'([^']+)'|"([^"]+)"|([^\s;&|)]+))/giu)) add(m[1] || m[2] || m[3])
   for (const m of output.matchAll(/(?:报告|report|saved|written|output)["'\s:=：]+([^\r\n"',;]+?\.(?:log|txt|json|csv))\b/giu)) add(m[1])
@@ -103,6 +108,7 @@ export function productFiles(task, exec, value, cwd) {
 }
 
 const interpreter = /^(?:node|python(?:\d+(?:\.\d+)*)?|py|pwsh|bash|sh|ruby|perl)(?:\.exe)?\s+/iu
+const pythonTests = /^(?:&\s*)?['"]?(?:[^\s"'|;&]*[\\/])?(?:python[0-9.]*|py)(?:\.exe)?['"]?\s+(?:-m\s+(?:unittest|pytest)|(?:\.[\\/])?manage\.py\s+test)(?:\s|$)/iu
 const verify = /(?:^|[./_-])(?:tests?|spec|probe|verify|check|validate|smoke|capture)(?:[._/-]|$)/iu
 const explicitWrite = /\b(?:copyfile|rename|rmtree|set-content|add-content|out-file|copy-item|move-item|remove-item|new-item|writefile(?:sync)?|writeall(?:text|bytes|lines)|tofile|write_text|write_bytes|unlink|mkdir|touch|rm|mv|cp|tee|sed\s+-i)\b|(?:npm|pnpm|yarn)(?:\.cmd)?\s+(?:install|ci|add|(?:run )?build)\b/iu
 
@@ -123,11 +129,15 @@ function shellEdit(task, exec, cwd, measured) {
     .replace(/@(["'])\r?\n[\s\S]*?^\1@/gmu, '').replace(/\b2>&1\b/gu, '')
   for (const m of clean.matchAll(/>{1,2}\s*(?:"([^"]*)"|'([^']*)'|([^\s;|&]+))/gu)) {
     const name = m[1] || m[2] || m[3]
-    if (name !== '$null' && name !== '/dev/null' && !recordFile(task, resolve(name), cwd)) return true
+    if (name !== '$null' && name !== '/dev/null' && !recordFile(task, resolve(name), cwd, measured)) return true
   }
   let validation = false
   for (const part of clean.split(/;|&&|\|\||\r?\n/u)) {
     const text = part.trim().replace(/\s*\|\s*(?:Out-Null|Select-Object\s+-(?:Last|First)\s+\d+)\s*$/iu, '').trim()
+    if (pythonTests.test(text) && !/[|\x60]|\$\(|\s&/u.test(text)) {
+      validation = true
+      continue
+    }
     if (!interpreter.test(text)) {
       if (/^(?:&\s*)?\S+\.(?:ps1|cmd|bat|sh|exe)(?:\s|$)/iu.test(text)) return true
       // A quoted progress/exit message is output, not another command.
@@ -142,8 +152,9 @@ function shellEdit(task, exec, cwd, measured) {
     if (!match) return true
     const file = resolve(match[1] || match[2] || match[3])
     const validator = verify.test(path.posix.basename(file)) || (measured && processDir.test(file))
+    const testDir = /(?:^|\/)(?:tests?|specs?|__tests__|验证|过程文件|验证记录|diagnostics|evidence)\//iu.test(file)
     if (!local(file) || !validator || !/\.(?:[cm]?js|ts|py|sh|ps1|pl|rb)$/iu.test(file) ||
-        !/(?:^|\/)(?:tests?|specs?|__tests__|验证|过程文件|验证记录|diagnostics|evidence)\//iu.test(file)) return true
+        !(testDir || (measured && /(?:^|\/)tools\//iu.test(file)))) return true
     if (/[|]/u.test(text) || /\$\(|\x60/u.test(text)) return true
     validation = true
   }

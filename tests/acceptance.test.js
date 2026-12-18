@@ -2,7 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { evaluate, plan, receipt, startTask } from '../src/task.js'
 import { EVENT, projection, SUCCESS, status } from '../src/session.js'
-import { reviewResult } from '../src/delegation.js'
+import { reviewRequest, reviewResult } from '../src/delegation.js'
 
 const fps = { requirement: '至少 60 fps', kind: 'hard', test: '以同一场景测帧率', proof: 'tool', comparison: 'min', target: 60 }
 const look = { requirement: '画面可读', kind: 'open', test: '在实际尺寸检查画面', proof: 'image' }
@@ -195,6 +195,20 @@ test('按真实文件变化局部失效，过程文件不影响结果，配置�
   state = first
   emit('bash', { command: 'node changeApp.js' }, {})
   assert.equal(state.view.passed, 0)
+})
+
+test('工程说明只影响关联验收；大范围变更及必要独立复核不缩小范围', () => {
+  const current = { ...startTask('维护业务系统', 0), goal: '维护业务系统', checks: [
+    { ...fps, id: 1 }, { ...look, id: 2, paths: ['docs/guide.md'] },
+  ] }
+  const edit = file => receipt(current, { name: 'edit', callId: 'doc', arguments: { file_path: file } },
+    { value: { path: file }, content: [] }, [], process.cwd())
+  assert.deepEqual(edit('docs/guide.md').affected, [2])
+  assert.deepEqual(edit('docs/guide.js').affected, [1, 2])
+  const review = { decision: 'completed', serial: 4, review: { verdict: 'experiment', checkId: 2, test: '窄屏下打开' } }
+  const task = { ...current, review, invalidated: { 1: 5, 2: 5 } }
+  assert.match(reviewRequest(task, 'stop', 'completed').prompt, /至少 60 fps/)
+  assert.match(reviewRequest({ ...task, mandatory: true, invalidated: {} }, 'stop', 'completed').prompt, /至少 60 fps/)
 })
 
 test('成品入口是独立硬要求；手动版本声明不能继承过期结果', () => {

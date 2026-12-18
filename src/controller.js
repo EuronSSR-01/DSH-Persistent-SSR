@@ -6,7 +6,7 @@ import { Delegations, blindPair, preference, reviewHint, reviewRequest, reviewRe
 import { POLICY, registerTools } from './tools.js'
 import { candidateAdvice, visualAdvice, qualityAdvice, iterationAdvice } from './visual.js'
 import { inspectImage, timingAdvice } from './diagnostics.js'
-import { continuation, reopened, newCandidate, resumeMessage } from './continuation.js'
+import { continuation, reopened, newCandidate, resumeMessage, sideMessage } from './continuation.js'
 import { productFiles, versions, changedFiles } from './changes.js'
 
 function notice(text) {
@@ -248,7 +248,7 @@ export function createController({ ctx, read, write: publish, blocked }) {
       return { escalated: true, phase: 'compare', next: '本任务禁止委派。自行从原始要求复查，比较独立解释并做区分实验。' }
     }
     try {
-      const jobs = await record.pool.start(task, [reviewRequest(task, mode)], signal, mode)
+      const jobs = await record.pool.start(task, [reviewRequest(task, mode, decision)], signal, mode)
       const [report] = await record.pool.collect([jobs[0].id], signal)
       if (report.error) throw new Error(report.error)
       const verdict = reviewResult(task, purpose, report.structured)
@@ -399,7 +399,7 @@ export function createController({ ctx, read, write: publish, blocked }) {
         const judge = task.visual && task.allowDelegation && !task.limited && !task.reviewIssue &&
           checks.some(c => c.kind === 'open' && c.proof === 'image' && c.version === version && c.evidence) &&
           !['repair_test', 'blocked', 'exhausted'].includes(decision) &&
-          (contrast || task.proactive || ['review', 'handoff', 'completed', 'quality', 'human'].includes(decision))
+          (contrast || task.proactive || (task.creative !== '业务界面' && ['review', 'handoff', 'completed', 'quality', 'human'].includes(decision)))
         if (judge) {
           const observed = { ...context, checks, version }
           const pair = blindPair(observed)
@@ -484,9 +484,10 @@ export function createController({ ctx, read, write: publish, blocked }) {
     const record = sessions.get(agent)
     if (!record || message.source.kind !== 'user' || !current(agent)) return
     // Invalidate work immediately, including a parent waiting for an activation.
-    if (stopRequest.test(userText([message]))) {
+    const input = userText([message])
+    if (stopRequest.test(input)) {
       void stop(agent, '用户要求暂停').catch(reportError)
-    } else if (!agent.inbox.nextTurn.some(m => m.id === message.id)) {
+    } else if (!sideMessage(current(agent), input) && !agent.inbox.nextTurn.some(m => m.id === message.id)) {
       record.generation++
       void record.pool.cancel().catch(reportError)
     }
@@ -508,9 +509,10 @@ export function createController({ ctx, read, write: publish, blocked }) {
       if (active(state.task)) patch(agent, { end: 'blocked', reason: conflict })
       return decision
     }
+    const aside = input && sideMessage(state.task, input)
     if (input || decision.messages.some(m => m.source.kind === 'agent-instructions')) {
       record.projectRule = projectRestriction(agent.session, decision.messages)
-      if (!input && record.projectRule && state.task?.allowDelegation && active(state.task)) {
+      if ((!input || aside) && record.projectRule && state.task?.allowDelegation && active(state.task)) {
         record.generation++
         patch(agent, { restriction: record.projectRule, allowDelegation: false })
         await record.pool.cancel()
@@ -518,7 +520,10 @@ export function createController({ ctx, read, write: publish, blocked }) {
       }
     }
     let resuming = ''
-    if (input) {
+    if (aside) {
+      resuming = (aside === 'question' ? '先据实简答用户的追问' : '按补充信息核对材料来源，只复查受影响的结论') +
+        '，随后接着原任务，不重新立项或重复派工。' + describe(state.task)
+    } else if (input) {
       const intent = continuation(state.task, input)
       record.generation++
       record.gap = null
@@ -597,11 +602,12 @@ export function createController({ ctx, read, write: publish, blocked }) {
       record.promptedAt = task.checkedAt
       const prior = task.best || task.history?.at(-1)
       const strength = prior?.preserve || prior?.strength
-      const direction = prior ? '对照' + (task.best ? '最佳版 ' : '历史候选 ') + prior.version +
+      const business = task.creative === '业务界面'
+      const direction = business ? '' : prior ? '对照' + (task.best ? '最佳版 ' : '历史候选 ') + prior.version +
         (strength ? '，注意保留：' + strength : '') + '，给出 contrast 及退步或改善的具体依据。' :
         '先评估首版，不要等到交付才首次验收。'
       const entry = task.evidence.find(e => e.n === observed.receipt)
-      const light = entry?.imageRef && !task.limited
+      const light = entry?.imageRef && !task.limited && !business
         ? await inspectImage(ctx.get('attachments'), entry.imageRef, signal) : ''
       if (current(agent) !== task) return decision
       const reminder = notice(hint + direction + light + candidateAdvice(task, entry) + '已取得候选证据 #' + observed.receipt + '（核对标准 ' + observed.id +

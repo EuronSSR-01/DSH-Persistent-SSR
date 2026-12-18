@@ -44,7 +44,16 @@ function reportLines(text) {
     } catch { /* Truncated tool output may still contain complete individual lines. */ }
   }
   return text.replace(/\r?\n[ \t]*(?=(?:http(?:status)?\s*[:=]?\s*\d{3}\b|file:\/\/))/gu, ' ')
-    .split(/\r?\n/u).map(line => ({ line }))
+    .split(/\r?\n/u).map(line => {
+      // Verbose unittest/Django and pytest output binds a verdict to a named
+      // case. A final "Ran N tests ... OK" never identifies any one case.
+      const unit = /^\s*(\w+)\s+\([^)]+\)\s*\.\.\.\s*(.*)$/u.exec(line)
+      const row = unit || /^\s*\S+::(\w+)(?:\[[^\]]+\])?\s+(passed|failed|error|skipped|xfailed|xpassed)\b/u.exec(line)
+      if (!row) return { line }
+      const verdict = row[2].trim()
+      return { line, name: row[1], testPassed: unit ? verdict === 'ok' : verdict === 'passed',
+        failed: /^(?:fail(?:ed)?|error|unexpected success)\b/u.test(verdict) }
+    })
 }
 
 const httpStatus = /\bhttp(?:[_-]?status(?:code)?)?["']?\s*[:=]?\s*["']?(\d{3})\b/u
@@ -106,11 +115,12 @@ function matchReport(task, result, exec, ok, file) {
     const keys = combined ? [...names, ...parts] : names
     const measured = new Set()
     let found = false, bad = false
-    for (const { name, line, failed } of lines) {
+    for (const { name, line, failed, testPassed } of lines) {
       const heading = combined && line.includes(names[0])
       for (const key of heading ? names : keys) {
         if (name !== undefined && name !== key) continue
-        const verdict = failed ? 'fail' : testResult(line, key, c.delivery)
+        if (!failed && testPassed !== undefined && (!testPassed || c.delivery || c.comparison)) continue
+        const verdict = failed ? 'fail' : testPassed ? 'match' : testResult(line, key, c.delivery)
         if (verdict === 'fail') bad = true
         if (verdict === 'match') {
           if (names.includes(key)) found = true

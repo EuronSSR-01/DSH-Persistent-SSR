@@ -43,11 +43,14 @@ export function visualPlan(request, args, checks) {
   }
   if (!visual) return { visual: false }
   const animated = !limited && !staticOnly && (motion.test(text) || art.some(c => c.proof === 'video'))
+  const freedom = /自由(?:创作|发挥|设计)|自行(?:选择|决定).{0,14}(?:构图|风格|视角)|有权决定|令人记住|视觉冲击|惊艳|电影感|art direction|creative freedom/iu.test(text)
+  const business = !animated && !freedom && /管理系统|管理平台|管理端|后台|业务|表单|报表|审批|录入|工作台|界面整改|文案整改/u.test(text) &&
+    !profiles.some(name => ['3D', '2D', '游戏与模拟', '影视', '版式'].includes(name))
   if (!art.length || (animated && creating.test(intent) && !art.some(c => c.proof === 'image'))) {
     checks.push({
       ...(/默认首屏|稳定首屏|首屏构图/u.test(text) ? { scene: 'stable' } : {}),
-      kind: 'open', proof: 'image', requirement: '实际成品符合原题的视觉重点和指定风格',
-      test: '查看实际尺寸与缩略图，评价主体、光影、层次和遮挡；改版与最佳画面对照。',
+      kind: 'open', proof: 'image', requirement: business ? '信息准确易读、操作清晰，符合指定设计' : '实际成品符合原题的视觉重点和指定风格',
+      test: business ? '在目标视口检查真实内容、状态提示和遮挡。' : '查看实际尺寸与缩略图，评价主体、光影、层次和遮挡；改版与最佳画面对照。',
     })
   }
   if (animated) {
@@ -62,7 +65,6 @@ export function visualPlan(request, args, checks) {
     }
   }
   const direction = args.direction?.trim() || art[0]?.requirement || args.goal
-  const freedom = /自由(?:创作|发挥|设计)|自行(?:选择|决定).{0,14}(?:构图|风格|视角)|有权决定|令人记住|视觉冲击|惊艳|电影感|art direction|creative freedom/iu.test(text)
   // Read the brief before the model's paraphrase: fidelity does not choose the production method.
   const reference = profiles.includes('参考还原')
   const brief = request.split('\n最新修正：').at(-1)
@@ -71,7 +73,7 @@ export function visualPlan(request, args, checks) {
   const creative = limited ? '限定修改' : reference && edit && !recreate ? '原图编辑'
     : reference && (recreate || /还原|复刻|严格遵循|忠实再现/u.test(brief)) ? '忠实还原'
     : /布料|物理引擎|物理模拟|仿真/u.test(text) && !freedom ? '可信模拟'
-      : freedom ? '开放创作' : '定向设计'
+      : freedom ? '开放创作' : business ? '业务界面' : '定向设计'
   return { visual, profiles: limited ? [] : profiles, limited, animated, direction, creative,
     proactive: creative === '开放创作' && !!args.complex }
 }
@@ -87,6 +89,7 @@ function experiment(task) {
 export function visualAdvice(task, blind = false) {
   if (!task.visual) return ''
   if (task.limited) return '只核查受改动影响的画面，保持原设计。'
+  if (task.creative === '业务界面') return '按实际业务流程看界面。核对数据口径、空值与零值、提示是否误导，以及目标视口下的阅读顺序、操作可达性和样式一致性。不为个人偏好重新设计。'
   const selected = methods.filter(([name]) => task.profiles?.includes(name))
   const priority = task.profiles?.includes('参考还原') ? ['参考还原', '2D'] :
     task.creative === '可信模拟' ? ['游戏与模拟', '动效'] : []
@@ -120,7 +123,7 @@ export function qualityAdvice(task) {
 }
 
 export function iterationAdvice(task, args) {
-  if (!task.visual || task.limited) return ''
+  if (!task.visual || task.limited || task.creative === '业务界面') return ''
   const rethink = args.decision === 'reroute' || task.stagnant >= 2
   if ((rethink || args.decision === 'fix') && ['忠实还原', '原图编辑', '可信模拟'].includes(task.creative)) return experiment(task)
   if (rethink) return '如果多轮微调无收益，换构图、光线组织或叙事视角做小样，而非继续堆特效。'
@@ -153,6 +156,7 @@ export function deliveryMethod(request, goal) {
 export function candidateAdvice(task, entry) {
   if (!task.visual || task.limited) return ''
   const size = entry?.dimensions ? '当前观察尺寸 ' + entry.dimensions + '，注意与交付尺寸的差异。' : ''
+  if (task.creative === '业务界面') return size + visualAdvice(task)
   const methods = task.profiles || []
   const test = ['忠实还原', '原图编辑', '可信模拟'].includes(task.creative) ? experiment(task) : methods.includes('参考还原') ? '只对照用户要求借鉴的特征，不照搬无关细节。'
     : methods.includes('3D') ? '若主体不清，固定模型只试机位或曝光，比较轮廓和遮挡。'

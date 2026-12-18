@@ -1,5 +1,22 @@
 import { pending } from './evidence.js'
-import { resumable } from './session.js'
+import { active, resumable } from './session.js'
+
+// Use the same decision at inbox insertion (before cancellation) and pre-step.
+// Only a standalone question or provenance note is a side message. A question
+// mark alone says nothing about whether the user is changing the brief.
+export function sideMessage(task, input) {
+  if (!active(task)) return false
+  const text = input.replace(/\[image\]/gu, '').trim().replace(/[？?！!。.\s]+$/u, '')
+  if (!text || /[\n。；;?!？！]|(?:先别|不要|禁止|暂停|停止|取消|改成|换成|顺便|另外|修复|重做|新任务)/u.test(text)) return false
+  if (/^(?:补充(?:说明|信息)?[：:，,]?\s*)?(?:这|那)(?:个|张|份)?(?:文件|截图|图|报告|日志)是(?:之前|上次|旧版|原来)的(?:版本|记录|截图)?$/u.test(text)) return 'context'
+  const query = text.replace(/^(?:(?:请问|问一下|我想问一下|你看一下|你看看|你|现在|目前|当前)[，,\s]*)+/u, '').replace(/[呀啊呢]$/u, '')
+  if (/^(?:任务|进度|进展|执行|测试|验证|做[得的]?|跑[得的]?)?(?:进度|进展如何|怎么样了?|如何了?|到哪(?:里|一步)?了?|完成了吗|还要多久|还在(?:跑|执行|运行|做)吗)$/u.test(query) ||
+      /^(?:status|progress|how(?:'s| is) it going)$/iu.test(query)) return 'question'
+  const issue = /红[叉×✗❌]+|报错|错误|失败|异常|卡住|后台任务/u
+  if (issue.test(query) && /(?:怎么回事|什么(?:意思|情况|原因)|有影响吗|正常吗|(?:失败|卡住)了吗|^为什么.+(?:了|失败|报错))$/u.test(query) &&
+      !/改|删|加|换|重跑|再跑|处理|解决|调整|关闭|继续|启动|禁止|别|不许|只做|只读|不用|不准|不得/u.test(query)) return 'question'
+  return false
+}
 
 // Only direct user messages may request a continuation. A new brief that
 // happens to contain “继续” must not revive a different task.

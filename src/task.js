@@ -330,7 +330,7 @@ function compare(task, checks, args) {
   const verified = checks.some(c => c.status === 'pass' || Number.isFinite(c.gap))
   if (!best) {
     const previous = task.history?.findLast(c => c.version !== args.version)
-    if (previous && !args.contrast && checks.some(c => c.kind === 'open' && c.proof === 'image' &&
+    if (previous && task.creative !== '业务界面' && !args.contrast && checks.some(c => c.kind === 'open' && c.proof === 'image' &&
         c.status === 'pass' && previous.checks.some(p => p.id === c.id))) {
       return { issue: '前一候选 ' + previous.version + ' 未被批准，但有可比较的实作。请用 contrast 说明取舍，保留有价值的部分。' }
     }
@@ -339,17 +339,31 @@ function compare(task, checks, args) {
   const changed = best.version !== args.version || task.lastWrite > (best.serial ?? task.checkedAt)
   let improved = false
   let compareQuality = false
+  const pendingChecks = []
   for (const old of best.checks) {
     const now = checks.find(c => c.id === old.id)
     const gap = now.gap ?? Infinity
     const before = old.gap ?? Infinity
     if ((old.status === 'pass' && now.status !== 'pass') || gap > before) {
-      return { issue: '标准 ' + old.id + ' 相比 ' + best.version + ' 退步或缺少复验；保留原版，先修复或复验。' }
+      if (now.status === 'pending') {
+        pendingChecks.push(now)
+        continue
+      }
+      return { issue: '标准 ' + old.id + ' 尚未达到 ' + best.version + ' 的结果；保留原版，核实差异。' }
     }
     if ((old.status !== 'pass' && now.status === 'pass') || gap < before) improved = true
     if (changed && old.kind === 'open' && old.status === 'pass' &&
         (now.version !== old.version || now.evidence?.call !== old.evidence?.call)) compareQuality = true
   }
+  if (pendingChecks.length) {
+    const newVersion = args.version !== task.version || task.lastWrite > task.checkedAt
+    const gaps = pendingChecks.map(check => {
+      const ids = check.proof === 'tool' ? eligible(task, check, newVersion).slice(-4).map(e => '#' + e.n) : []
+      return ids.length ? check.id + '（可核对 ' + ids.join('/') + '）' : check.id
+    })
+    return { issue: '待核对标准 ' + gaps.join('、') + '，先引用本版已有结果，只补缺项。' }
+  }
+  if (compareQuality && !args.contrast && task.creative === '业务界面') return { improved }
   if (compareQuality && !args.contrast?.reason.trim()) {
     return { issue: '对照 ' + best.version + ' 的实际成品，用 contrast 提交 better / equal / worse 及具体依据。' }
   }
@@ -438,7 +452,9 @@ export function evaluate(task, args) {
       c.evidence?.n > task.review.serial && c.evidence.ok && !c.evidence.write && supports(c.evidence, c))
   if (unresolved) comparison.improved = false
   const improved = args.decision !== 'repair_test' && comparison.improved === true
-  const gained = improved ||
+  // Recovering checks on the current build is progress, not a better candidate.
+  const verifiedMore = checks.some((c, i) => c.status === 'pass' && c.evidence && task.checks[i].status !== 'pass')
+  const gained = improved || verifiedMore ||
     !!(tested && learning && !task.attempts.some(a => a.learning === learning) && last?.result !== args.result)
   const changedRoute = !!last && last.route !== args.route
   const stagnant = gained ? 0 : (changedRoute && tested ? 1 : task.stagnant + 1)
@@ -526,7 +542,7 @@ export function evaluate(task, args) {
     patch.next = [patch.next || task.delivery, '核对最终入口、交付文件和所需服务，整理已有记录。产品未变时只补缺项，确认后再提交最终决定。'].filter(Boolean).join(' ')
     return { patch }
   }
-  const firstCandidate = task.complex && ['continue', 'fix'].includes(args.decision) && !task.inspected &&
+  const firstCandidate = task.complex && ['continue', 'fix'].includes(args.decision) && !task.inspected && !SUCCESS.has(task.review?.decision) &&
     (observed || checks.some(c => (!task.visual || c.kind === 'open') && c.evidence?.ok && !c.evidence.write && supports(c.evidence, c)))
   if (args.decision === 'review' || firstCandidate) {
     patch.inspected = true
@@ -535,6 +551,11 @@ export function evaluate(task, args) {
   }
   if (args.decision === 'repair_test') {
     patch.next = '先用已知失败样本证明检查能发现问题，再用同一检查复验当前版本。' + patch.next
+  }
+  if (args.decision === 'continue' && !patch.regression && checks.every(c => c.status === 'pass') && validationGap === null) {
+    if (unresolved) patch.next = '按原失败条件验证独立复核指出的问题：' + objection.test
+    else if (!comparison.issue) patch.next = '检查已齐。无实质缺陷就提交 completed 或 quality，不为可选优化另开一轮。'
+    return { patch }
   }
   if (!gained && patch.escalated && stagnant >= 2 && !task.running && !missing &&
       checks.some(c => c.status !== 'pass') && new Set(attempts.filter(a => a.tested).map(a => a.route)).size >= 2) {

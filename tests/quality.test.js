@@ -58,6 +58,22 @@ test('按实际目录区分验证命令与可更改成品的命令；不能靠�
   }
 })
 
+test('具名测试必须有本项成功结果；跳过、失败、截断、混合写入不能通过', () => {
+  const suite = { ...task, checks: ['test_one', 'test_two', 'test_three'].map((marker, i) => ({ ...check, id: i + 1, marker })) }
+  function run(text, command = 'python -m unittest -v') {
+    return receipt(suite, { name: 'pwsh', callId: 'suite', arguments: { command } },
+      { content: [{ type: 'text', text }], value: { exitCode: 0 } }, [], process.cwd())
+  }
+  const output = "test_one (pkg.A.test_one) ... ok\ntest_two (pkg.B.test_two) ... FAIL\ntest_three (pkg.C.test_three) ... skipped 'offline'"
+  assert.deepEqual(run(output).matches, [1])
+  assert.deepEqual(run(output).affected, [2])
+  assert.deepEqual(run('test_one (pkg.A.test_one) ...').matches, [])
+  assert.deepEqual(run('test_one (pkg.A.test_one) ... ok\ntest_one (pkg.B.test_one) ... ERROR').matches, [])
+  assert.deepEqual(run('tests/test.py::Class::test_two PASSED [50%]\ntests/test.py::test_three FAILED [100%]', 'python -m pytest -v').matches, [2])
+  assert.equal(run(output, 'python manage.py test; node change.js').scope, 'product')
+  assert.equal(run(output, 'python manage.py test > src/product.js').scope, 'product')
+})
+
 test('九区亮度只定位视觉疑点，透明像素不参与；非视觉任务不加美术要求', () => {
   const image = new Uint8Array(4 * 9)
   for (let i = 3; i < image.length; i += 4) image[i] = 255
@@ -178,6 +194,10 @@ test('有实测版本时分开报告写入、构建与产品变更；混合命�
   assert.deepEqual(run(verify).matches, [2])
   assert.deepEqual(run(verify).reports, ['过程文件/run.txt'])
   assert.equal(run(verify, 'v2').scope, 'product')
+  const browser = 'node tools/browser_verify.mjs *> logs/browser.log; $code=$LASTEXITCODE; Get-Content logs/browser.log'
+  assert.deepEqual(run(browser).matches, [2])
+  assert.deepEqual(run(browser).reports, ['logs/browser.log'])
+  assert.equal(run(browser, 'v2').scope, 'product')
   const record = `Copy-Item '过程文件/run.txt' '过程文件/final.txt' -Force; & $py -c @'
 root=Path('过程文件')
 sheet.save(root/'motion.png')

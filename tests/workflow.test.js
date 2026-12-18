@@ -543,6 +543,28 @@ test('中断后继续、菜单恢复沿用同一目标；修改要求和换任�
   assert.equal(w.state().task.request, '新任务：写封信')
 })
 
+test('执行中问进度、红叉或说明材料来源保留现场；混合修改仍更新要求', async t => {
+  const w = workflow(t, '验证入口和详情')
+  await w.run('plan', { ...plan, checks: [check, { ...check, test: '打开详情' }] })
+  w.evidence(1)
+  await w.run('checkpoint', { decision: 'continue', result: '已核对入口', checks: [pass(1)] })
+  await w.run('delegate', { jobs: [{ role: 'read', context: 'fresh', label: '说明', prompt: '核对详情说明' }] })
+  const before = w.state().task
+  for (const text of ['现在做得怎么样了？', '右边那些红叉叉是怎么回事？', '这个文件是之前的版本。']) {
+    const message = { id: text, source: { kind: 'user' }, content: [{ type: 'text', text }] }
+    w.events.get('agent/inbox/inserted')({ agent: w.agent, message })
+    assert.match((await w.step(text)).messages.at(-1).content[0].text, /接着原任务/)
+    assert.equal(w.state().task, before)
+    assert.equal(w.calls[0].signal.aborted, false)
+  }
+  await w.run('collect')
+  await w.step('红叉是怎么回事？顺便修复详情页')
+  assert.equal(w.state().task.revision, 2)
+  assert.equal(w.state().task.inherited[0].evidence.n, 1)
+  await w.run('plan', { ...plan, checks: [{ ...check, reuse: 1 }, { ...check, test: '详情无报错' }] })
+  assert.deepEqual(w.state().task.checks.map(c => c.status), ['pass', 'pending'])
+})
+
 test('重做一版保留最佳副本，当前验收清零；附加限制重新核对权限', async t => {
   const w = workflow(t, '核查入口')
   await w.run('plan', { ...plan, artifacts: ['index.html'] })
@@ -832,6 +854,64 @@ test('长任务保留本版相关实测，旧的无关记录可淘汰；真正�
   w.result('pwsh', '打开入口：失败')
   assert.equal(w.state().view.passed, 0)
   assert.match(await w.run('checkpoint', { ...done, checks: [pass(1, 1)] }), /过期/)
+})
+
+test('全套结果逐项复用，分批补回通过项不触发探索，也不提前覆盖最佳版本', async t => {
+  const w = workflow(t, '核对计算结果')
+  const checks = Array.from({ length: 5 }, (_, i) => ({ ...check, marker: 'test_case_' + i }))
+  await w.run('plan', { ...plan, checks })
+  const run = () => w.result('pwsh', checks.map(c => c.marker + ' (app.Case.' + c.marker + ') ... ok').join('\n') +
+    '\nRan 5 tests in 1.0s\nOK', { exitCode: 0 },
+    { command: "$env:PYTHONUTF8='1'; & '.\\.venv\\Scripts\\python.exe' manage.py test -v 2 2>&1" })
+  run()
+  const progress = { decision: 'continue', result: '核对批次' }
+  await w.run('checkpoint', { ...progress, checks: checks.map((_, i) => pass(i + 1)) })
+  assert.equal(w.state().view.passed, 5)
+  w.edit('更新公共逻辑')
+  w.result('pwsh', 'Ran 5 tests in 0.8s\nOK')
+  assert.deepEqual(w.state().task.evidence.at(-1).matches, [])
+  run()
+  for (const id of [1, 2, 3, 4, 5]) {
+    const out = await w.run('checkpoint', { ...progress, checks: [pass(id)] })
+    if (id < 5) assert.match(out, /可核对 #4/)
+    assert.doesNotMatch(out, /退步|换构图|比较不同路线|复查假设/)
+    assert.equal(w.state().view.passed, id)
+    assert.equal(w.state().task.stagnant, 0)
+    assert.equal(w.state().task.best.version, 'v1')
+  }
+  assert.equal(w.calls.length, 0)
+  assert.deepEqual(w.state().task.checks.map(c => c.evidence.n), [4, 4, 4, 4, 4])
+  assert.match(await w.run('checkpoint', done), /完成/)
+})
+
+test('业务界面：全通过仍拦截真实反例；修正后只复核受影响项，偏好不妨碍交付', async t => {
+  const w = workflow(t, '整改管理系统的业务页面', [
+    { verdict: 'experiment', checkId: 2, finding: '用户会把空值当成零', action: '区分状态', test: '检查未计算和零命中的页面' },
+    { ...enough, finding: '未计算与零值已区分，换色仅属偏好', action: '可选：换色' },
+  ])
+  const message = await w.run('plan', { ...plan, goal: '核对业务页面', complex: true, checks: [
+    { ...check, requirement: '保留原有导入能力', paths: ['src/import.js'] },
+    { ...check, kind: 'open', proof: 'image', requirement: '状态信息明确', paths: ['src/view.js'] },
+  ] })
+  assert.match(message, /业务流程/)
+  assert.doesNotMatch(message, /主光|构图|小样/)
+  w.evidence(1, { imageRef: { attachmentId: 'old' } })
+  const final = { ...done, decision: 'quality' }
+  await w.run('checkpoint', { ...final, checks: [pass(1), pass(2, 1, '数字清晰可见')] })
+  assert.equal(w.state().task.end, '')
+  assert.match(w.calls[0].prompt[0].text, /只有偏好.*sufficient/)
+  assert.match(await w.run('checkpoint', final), /只补标准 2/)
+  assert.equal(w.calls.length, 1)
+  w.result('edit', '', { path: 'src/view.js', after: '未计算' })
+  w.evidence(3, { imageRef: { attachmentId: 'new' } })
+  await w.run('checkpoint', { decision: 'continue', result: '修复未计算状态', checks: [pass(2, 3, '零与未计算分别显示')] })
+  assert.equal(w.calls.length, 1)
+  await w.run('checkpoint', final)
+  assert.equal(w.calls.length, 2)
+  const followup = w.calls[1].prompt[0].text
+  assert.match(followup, /按原失败条件.*检查未计算和零命中的页面/s)
+  assert.doesNotMatch(followup, /保留原有导入能力|用户会把空值当成零|光线组织/)
+  assert.equal(w.state().task.end, 'quality')
 })
 
 test('按已出现的本地报告路径补验，同一候选复用实际反例检查而不重复要字段', async t => {
